@@ -7,83 +7,96 @@ and other modules are missing), this module installs a stub of it with the same 
 
 from __future__ import annotations
 
+import re
 import sys
 import types
 from functools import cached_property
-from typing import Iterable
+from typing import TYPE_CHECKING, Iterable
 
-from treehornx import smt as sx
-from treehornx.analysis.constraints.symbols import Parent, Role, Slot, Symbol
+from pysmt import shortcuts as ps
+from pysmt.fnode import FNode
+from pysmt.typing import BOOL, INT
+from typing_extensions import override
+
+from treehornx.analysis.constraints.symbols import Parent, Role, Slot, variable, with_role
 
 
-try:
+if TYPE_CHECKING:
     from treehornx.analysis.commons.ConstrTLab import ConstrTLab
-except ImportError:
+else:
+    try:
+        from treehornx.analysis.commons.ConstrTLab import ConstrTLab
+    except ImportError:
 
-    class ConstrTLab:
-        def __init__(self, tlab: object, builder: object) -> None:
-            self.tlab = tlab
-            self.builder = builder
+        class ConstrTLab:
+            def __init__(self, tlab: object, builder: object) -> None:
+                self.tlab = tlab
+                self.builder = builder
 
-        def key(self) -> tuple[object, ...]:
-            return (self.tlab,)
+            def key(self) -> tuple[object, ...]:
+                return (self.tlab,)
 
-        @cached_property
-        def _hash(self) -> int:
-            return hash((type(self), self.key()))
+            @cached_property
+            def _hash(self) -> int:
+                return hash((type(self), self.key()))
 
-        def __hash__(self) -> int:
-            return self._hash
+            def __hash__(self) -> int:
+                return self._hash
 
-        def __eq__(self, other: object) -> bool:
-            if self is other:
-                return True
-            if type(other) is not type(self):
-                return False
-            assert isinstance(other, ConstrTLab)
-            return self.key() == other.key()
+            def __eq__(self, other: object) -> bool:
+                if self is other:
+                    return True
+                if type(other) is not type(self):
+                    return False
+                assert isinstance(other, ConstrTLab)
+                return self.key() == other.key()
 
-        def symbols(self, role: Role | None = None) -> list[Symbol]:
-            raise NotImplementedError
+            def symbols(self, role: Role | None = None) -> list[FNode]:
+                raise NotImplementedError
 
-        def args(self, role: Role | None = None) -> list[Symbol]:
-            raise NotImplementedError
+            def args(self, role: Role | None = None) -> list[FNode]:
+                raise NotImplementedError
 
-        def constraints(self, role: Role | None = None) -> list[sx.SExpr]:
-            raise NotImplementedError
+            def constraints(self, role: Role | None = None) -> list[FNode]:
+                raise NotImplementedError
 
-        def rename(self, expr: sx.SExpr, role: Role | None = None) -> sx.SExpr:
-            return expr
+            def rename(self, expr: FNode, role: Role | None = None) -> FNode:
+                return expr
 
-        @staticmethod
-        def consistency_constraints(parent: ConstrTLab, child: ConstrTLab, j: int) -> list[sx.SExpr]:
-            return parent.consistency(child, j)
+            @staticmethod
+            def consistency_constraints(parent: ConstrTLab, child: ConstrTLab, j: int) -> list[FNode]:
+                return parent.consistency(child, j)
 
-        def consistency(self, child: ConstrTLab, j: int) -> list[sx.SExpr]:
-            raise NotImplementedError
+            def consistency(self, child: ConstrTLab, j: int) -> list[FNode]:
+                raise NotImplementedError
 
-    _stub = types.ModuleType("treehornx.analysis.commons.ConstrTLab")
-    _stub.ConstrTLab = ConstrTLab  # type: ignore[attr-defined]
-    sys.modules["treehornx.analysis.commons.ConstrTLab"] = _stub
+        _stub = types.ModuleType("treehornx.analysis.commons.ConstrTLab")
+        _stub.ConstrTLab = ConstrTLab  # type: ignore[attr-defined]
+        sys.modules["treehornx.analysis.commons.ConstrTLab"] = _stub
 
 
 # ----------------------------------------------------------------------------- helpers for the tests
 
 
-def sym(name: str, role: Role | None = None) -> Symbol:
-    """A symbol; the names starting with `b` are Bool, the others Int."""
-    type_ = sx.Type.Bool if name.startswith("b") else sx.Type.Int
-    return Symbol.make(base_name=name, type=type_, role=role)
+def sym(name: str, role: Role | None = None) -> FNode:
+    """A symbol; the names `b<digits>` (`b1`, `b2`, …) are Bool, the others Int."""
+    type_ = BOOL if re.fullmatch(r"b\d+", name) else INT
+    return variable(name, type_, role)
 
 
-def eq(a: sx.SExpr | int | bool, b: sx.SExpr | int | bool) -> sx.SExpr:
-    return sx.OpExpr.make(op=sx.Operator.EQ, args=(a, b))
+def term(a: FNode | int | bool) -> FNode:
+    """`a` as a term, a Python int or bool becomes a constant."""
+    if isinstance(a, bool):
+        return ps.Bool(a)
+    return ps.Int(a) if isinstance(a, int) else a
 
 
-def _with_role(expr: sx.SExpr, role: Role | None) -> sx.SExpr:
-    mapping: dict[sx.Var, sx.SExpr] = {
-        v: v.with_role(role) for v in set(expr.free_variables()) if isinstance(v, Symbol)
-    }
+def eq(a: FNode | int | bool, b: FNode | int | bool) -> FNode:
+    return ps.EqualsOrIff(term(a), term(b))
+
+
+def _with_role(expr: FNode, role: Role | None) -> FNode:
+    mapping: dict[FNode, FNode] = {v: with_role(v, role) for v in expr.get_free_variables()}
     return expr.substitute(mapping)
 
 
@@ -98,33 +111,38 @@ class FakeLabel(ConstrTLab):
         self,
         name: str,
         args: Iterable[str],
-        cons: Iterable[sx.SExpr] = (),
+        cons: Iterable[FNode] = (),
         links: dict[tuple[str, int], list[tuple[str, str]]] | None = None,
-        extra: dict[tuple[str, int], list[sx.SExpr]] | None = None,
+        extra: dict[tuple[str, int], list[FNode]] | None = None,
     ) -> None:
-        super().__init__(name, None)
+        super().__init__(name, None)  # pyright: ignore[reportArgumentType]
         self.name = name
         self._args = tuple(sym(a) for a in args)
-        quantified = {v for c in self.cons for v in c.free_variables() if isinstance(v, Symbol)} - set(self._args)
-        self._symbols = self._args + tuple(sorted(quantified, key=lambda v: v.name))
         self.cons = list(cons)
+        quantified = {v for c in self.cons for v in c.get_free_variables()} - set(self._args)
+        self._symbols = self._args + tuple(sorted(quantified, key=FNode.symbol_name))
         self.links = links or {}
         self.extra = extra or {}
 
+    @override
     def __repr__(self) -> str:
         return f"FakeLabel({self.name})"
 
-    def symbols(self, role: Role | None = None) -> list[Symbol]:
+    @override
+    def symbols(self, role: Role | None = None) -> list[FNode]:
         """The arguments, then the quantified symbols of the constraints (in name order)."""
-        return [s.with_role(role) for s in self._symbols]
+        return [with_role(s, role) for s in self._symbols]
 
-    def args(self, role: Role | None = None) -> list[Symbol]:
-        return [s.with_role(role) for s in self._args]
+    @override
+    def args(self, role: Role | None = None) -> list[FNode]:
+        return [with_role(s, role) for s in self._args]
 
-    def constraints(self, role: Role | None = None) -> list[sx.SExpr]:
+    @override
+    def constraints(self, role: Role | None = None) -> list[FNode]:
         return [_with_role(c, role) for c in self.cons]
 
-    def consistency(self, child: ConstrTLab, j: int) -> list[sx.SExpr]:
+    @override
+    def consistency(self, child: ConstrTLab, j: int) -> list[FNode]:
         assert isinstance(child, FakeLabel)
         pairs = self.links.get((child.name, j), [])
         return [eq(sym(a, Parent()), sym(b, Slot(j))) for a, b in pairs] + self.extra.get((child.name, j), [])

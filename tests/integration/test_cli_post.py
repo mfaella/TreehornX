@@ -36,6 +36,6 @@ def test_cli_dumps_the_post_system(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     result = CliRunner().invoke(app, ["verify", str(PROGRAM), "--post", "sll_sorted", "--smt2"])
     assert result.exit_code == 0, result.output
     text = (tmp_path / f"{PROGRAM.stem}_{POST_CHECK}.smt2").read_text()
-    assert "(declare-fun Post" in text
+    assert "(declare-fun THX" in text
     # the states of the negated automaton: the node state and the trail states
-    assert "p_post_n_error" in text and "_post_t" in text
+    assert "p_post_n_error" in text and "post_t" in text

@@ -19,32 +19,32 @@ from __future__ import annotations
 
 from typing import Callable, Iterable
 
-from treehornx import smt as sx
+from pysmt import shortcuts as ps
+from pysmt.fnode import FNode
+
 from treehornx.analysis.constraints.sdta.SDTAContext import SDTAContext
-from treehornx.analysis.constraints.symbols import Symbol
-from treehornx.symbolic_tree import Edge
 from treehornx.enum_models.enviroment import Env, global_env
 from treehornx.enum_models.helpers import end_of_lace, label_exit, points_here
 from treehornx.enum_models.labels import ExitCode, TLab
 from treehornx.enum_models.shape import label_errors, pair_errors
 from treehornx.enum_models.tainting import BoolPlus
 from treehornx.enum_models.TaintingEngine import TaintingEngine
-from treehornx.smt.preprocess import simplify
+from treehornx.symbolic_tree import Edge
 
 
-States = dict[str, Symbol]
+States = dict[str, FNode]
 """A state of an automaton: one symbol per component, by component name."""
 
-LabelError = Callable[[TLab, States], sx.SExpr]
-EdgeError = Callable[[TLab, States, TLab, States, int], sx.SExpr]
+LabelError = Callable[[TLab, States], FNode]
+EdgeError = Callable[[TLab, States, TLab, States, int], FNode]
 
 
-def no_label_error(label: TLab, states: States) -> sx.SExpr:
-    return sx.FALSE
+def no_label_error(label: TLab, states: States) -> FNode:
+    return ps.FALSE()
 
 
-def no_edge_error(parent: TLab, parent_states: States, child: TLab, child_states: States, j: int) -> sx.SExpr:
-    return sx.FALSE
+def no_edge_error(parent: TLab, parent_states: States, child: TLab, child_states: States, j: int) -> FNode:
+    return ps.FALSE()
 
 
 # memory ----------------------------------------------------------------------
@@ -54,8 +54,8 @@ def memory_label_error(exit_codes: Iterable[ExitCode] = (ExitCode.E,), env: Env 
     """The lace ends in the label with one of `exit_codes` (E: error, M: out of memory, O: label overflow)."""
     codes = frozenset(exit_codes)
 
-    def error(label: TLab, states: States) -> sx.SExpr:
-        return sx.Constant.make(value=label_exit(label.lab, env) in codes)
+    def error(label: TLab, states: States) -> FNode:
+        return ps.Bool(label_exit(label.lab, env) in codes)
 
     return error
 
@@ -66,8 +66,8 @@ def memory_label_error(exit_codes: Iterable[ExitCode] = (ExitCode.E,), env: Env 
 def shape_label_error(engine: TaintingEngine) -> LabelError:
     """The node of the label has a shape error (`shape.label_errors`)."""
 
-    def error(label: TLab, states: States) -> sx.SExpr:
-        return sx.Constant.make(value=bool(label_errors(engine, label)))
+    def error(label: TLab, states: States) -> FNode:
+        return ps.Bool(bool(label_errors(engine, label)))
 
     return error
 
@@ -75,8 +75,8 @@ def shape_label_error(engine: TaintingEngine) -> LabelError:
 def shape_edge_error(engine: TaintingEngine) -> EdgeError:
     """The edge has a shape error (`shape.pair_errors`)."""
 
-    def error(parent: TLab, parent_states: States, child: TLab, child_states: States, j: int) -> sx.SExpr:
-        return sx.Constant.make(value=bool(pair_errors(engine, Edge(parent, child, j))))
+    def error(parent: TLab, parent_states: States, child: TLab, child_states: States, j: int) -> FNode:
+        return ps.Bool(bool(pair_errors(engine, Edge(parent, child, j))))
 
     return error
 
@@ -103,9 +103,9 @@ def post_label_error(engine: TaintingEngine, post: SDTAContext, accept_empty: bo
     """SQ1: ψ_F of A¬post on the state of the output root. SQ2: the output is empty and `accept_empty` (A¬post
     accepts the empty tree)."""
 
-    def error(label: TLab, states: States) -> sx.SExpr:
-        accepted = post.psiF(dict(states)) if states and is_output_root(engine, label) else sx.FALSE
-        empty = sx.Constant.make(value=accept_empty and is_empty_output(engine, label))
-        return simplify(sx.OpExpr.make(op=sx.Operator.OR, args=(accepted, empty)))
+    def error(label: TLab, states: States) -> FNode:
+        accepted = post.psiF(dict(states)) if states and is_output_root(engine, label) else ps.FALSE()
+        empty = ps.Bool(accept_empty and is_empty_output(engine, label))
+        return ps.Or(accepted, empty).simplify()
 
     return error

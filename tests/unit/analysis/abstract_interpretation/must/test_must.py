@@ -2,39 +2,57 @@
 
 from __future__ import annotations
 
-from must_helpers import FakeLabel, eq, sym
+from typing import cast
 
-from treehornx import smt as sx
+from must_helpers import FakeLabel, eq, sym
+from pysmt import shortcuts as ps
+from pysmt.fnode import FNode
+from pysmt.typing import BOOL, INT
+
 from treehornx.analysis.abstract_interpretation.ConstConstrTLab import ConstConstrTLab
 from treehornx.analysis.abstract_interpretation.EqConstrTLab import EqConstrTLab
 from treehornx.analysis.abstract_interpretation.MustConstantEngine import ConstFacts, MustConstantEngine
 from treehornx.analysis.abstract_interpretation.MustEngine import BOTTOM, Bottom
 from treehornx.analysis.abstract_interpretation.MustEqualityEngine import MustEqualityEngine
-from treehornx.analysis.constraints.symbols import Parent, Slot, Symbol
-from treehornx.analysis.engines.Edge import Edge
-from treehornx.analysis.engines.SymbolicTree import SymbolicTree
+from treehornx.analysis.constraints.symbols import Parent, Slot, variable, with_role
+from treehornx.analysis.commons.ConstrTLab import ConstrTLab
+from treehornx.symbolic_tree import Edge, SymbolicTree
 from treehornx.utils import union_find as uf
 from treehornx.utils.union_find import UnionFind
 
 
 def tree(
     edges: list[tuple[FakeLabel, FakeLabel, int]], roots: list[FakeLabel], leaves: list[FakeLabel], arity: int = 1
-):
-    return SymbolicTree(frozenset(Edge(p, c, j) for p, c, j in edges), frozenset(roots), arity, frozenset(leaves))
+) -> SymbolicTree[ConstrTLab]:
+    return SymbolicTree(
+        frozenset(Edge[ConstrTLab](p, c, j) for p, c, j in edges), frozenset(roots), arity, frozenset(leaves)
+    )
 
 
-def classes(f: UnionFind[sx.Var] | Bottom) -> set[frozenset[str]]:
-    assert isinstance(f, UnionFind)
-    return {frozenset(v.name for v in cls) for cls in uf.partition(f)}
+def _name(v: FNode | int, label: ConstrTLab | None) -> str:
+    """The name of a symbol, or of the argument of `label` at the position `v` (the engines number the arguments)."""
+    if isinstance(v, int):
+        assert label is not None
+        return label.args()[v].symbol_name()
+    return v.symbol_name()
 
 
-def consts(f: ConstFacts | Bottom) -> dict[str, int | bool]:
+def classes(f: UnionFind[FNode] | UnionFind[int] | Bottom, label: ConstrTLab | None = None) -> set[frozenset[str]]:
+    """The classes of `f` by name; with `label`, `f` is on the positions of its arguments."""
+    assert not isinstance(f, Bottom)
+    partition: frozenset[frozenset[FNode | int]] = uf.partition(cast("UnionFind[FNode | int]", f))
+    return {frozenset(_name(v, label) for v in cls) for cls in partition}
+
+
+def consts(f: ConstFacts[FNode] | ConstFacts[int] | Bottom, label: ConstrTLab | None = None) -> dict[str, int | bool]:
+    """The constants of `f` by name; with `label`, `f` is on the positions of its arguments."""
     assert isinstance(f, ConstFacts)
-    return {v.name: c.value for v, c in f.consts.items()}
+    items: list[tuple[FNode | int, FNode]] = list(f.consts.items())
+    return {_name(v, label): c.constant_value() for v, c in items}
 
 
-def bool_sym(name: str) -> Symbol:
-    return Symbol.make(base_name=name, type=sx.Type.Bool, role=None)
+def bool_sym(name: str) -> FNode:
+    return variable(name, BOOL)
 
 
 def S(*names: str) -> frozenset[str]:
@@ -76,11 +94,11 @@ class TestUnionFind:
     def test_transform_and_equal(self) -> None:
         x, y = sym("x"), sym("y")
         u = uf.of([(x, y)])
-        assert classes(uf.transform(u, lambda v: v.with_role(Parent()))) == {S("p_x", "p_y")}
+        assert classes(uf.transform(u, lambda v: with_role(v, Parent()))) == {S("p_x", "p_y")}
         assert uf.equal(u, uf.of([(y, x)]))
         assert not uf.equal(u, UnionFind())
         # singletons do not count
-        single: UnionFind[sx.Var] = UnionFind()
+        single: UnionFind[FNode] = UnionFind()
         single[x]
         assert uf.equal(single, UnionFind())
 
@@ -92,7 +110,7 @@ class TestEquality:
     def test_leaf_projects_through_quantified_symbols(self) -> None:
         leaf = FakeLabel("leaf", ["x", "y"], [eq(sym("x"), sym("h")), eq(sym("h"), sym("y"))])
         engine = MustEqualityEngine(tree([], [leaf], [leaf]))
-        assert classes(engine.result(leaf)) == {S("x", "y")}
+        assert classes(engine.result(leaf), leaf) == {S("x", "y")}
 
     def test_join_over_alternatives(self) -> None:
         # slot 0 of the root has two alternative children: x = y in both, y = z in one only
@@ -101,9 +119,9 @@ class TestEquality:
         links = [("x", "a"), ("y", "b"), ("z", "c")]
         r = FakeLabel("r", ["x", "y", "z"], links={("c1", 0): links, ("c2", 0): links})
         engine = MustEqualityEngine(tree([(r, c1, 0), (r, c2, 0)], [r], [c1, c2]))
-        assert classes(engine.result(r)) == {S("x", "y")}
+        assert classes(engine.result(r), r) == {S("x", "y")}
         # top-down: each child keeps its own facts (the root adds nothing new)
-        assert classes(engine.result(c2)) == {S("a", "b", "c")}
+        assert classes(engine.result(c2), c2) == {S("a", "b", "c")}
 
     def test_two_slots_compose(self) -> None:
         # slot 0 gives x = y, slot 1 gives y = z: the root has x = y = z
@@ -113,7 +131,7 @@ class TestEquality:
             "r", ["x", "y", "z"], links={("c0", 0): [("x", "a"), ("y", "b")], ("c1", 1): [("y", "a"), ("z", "b")]}
         )
         engine = MustEqualityEngine(tree([(r, c0, 0), (r, c1, 1)], [r], [c0, c1], arity=2))
-        assert classes(engine.result(r)) == {S("x", "y", "z")}
+        assert classes(engine.result(r), r) == {S("x", "y", "z")}
 
     def test_top_down_brings_the_facts_of_a_sibling(self) -> None:
         # c2 (slot 1) makes the root's a = b; the edge to c1 (slot 0) links u to a and v to b: c1 gets u = v
@@ -121,8 +139,8 @@ class TestEquality:
         c2 = FakeLabel("c2", ["s", "t"], [eq(sym("s"), sym("t"))])
         r = FakeLabel("r", ["a", "b"], links={("c1", 0): [("a", "u"), ("b", "v")], ("c2", 1): [("a", "s"), ("b", "t")]})
         t = tree([(r, c1, 0), (r, c2, 1)], [r], [c1, c2], arity=2)
-        assert classes(MustEqualityEngine(t, top_down=False).result(c1)) == set()
-        assert classes(MustEqualityEngine(t).result(c1)) == {S("u", "v")}
+        assert classes(MustEqualityEngine(t, top_down=False).result(c1), c1) == set()
+        assert classes(MustEqualityEngine(t).result(c1), c1) == {S("u", "v")}
 
     def test_top_down_meets_before_the_join(self) -> None:
         # c has x = y; parent p1 adds y = z, parent p2 adds x = z: in both derivations x = y = z
@@ -141,10 +159,10 @@ class TestEquality:
         )
         t = tree([(p1, c, 0), (p1, w1, 1), (p2, c, 0), (p2, w2, 1)], [p1, p2], [c, w1, w2], arity=2)
         engine = MustEqualityEngine(t)
-        assert classes(engine.result(c)) == {S("x", "y", "z")}
+        assert classes(engine.result(c), c) == {S("x", "y", "z")}
         # the join after the meet would give only x = y: the two contexts share nothing
-        assert classes(engine.result(p1)) == {S("a", "b", "d")}
-        assert classes(engine.result(p2)) == {S("a", "b", "d")}
+        assert classes(engine.result(p1), p1) == {S("a", "b", "d")}
+        assert classes(engine.result(p2), p2) == {S("a", "b", "d")}
 
     def test_list_cycle(self) -> None:
         # L -> L | E through slot 0, with x and y copied; E has x = y: every finite list ends in E, so L has x = y
@@ -152,7 +170,7 @@ class TestEquality:
         links = [("x", "x"), ("y", "y")]
         node = FakeLabel("L", ["x", "y"], links={("L", 0): links, ("E", 0): links})
         engine = MustEqualityEngine(tree([(node, node, 0), (node, e, 0)], [node], [e]))
-        assert classes(engine.result(node)) == {S("x", "y")}
+        assert classes(engine.result(node), node) == {S("x", "y")}
 
     def test_cycle_without_base_case_has_no_derivation(self) -> None:
         node = FakeLabel("L", ["x", "y"], [eq(sym("x"), sym("y"))], links={("L", 0): [("x", "x")]})
@@ -160,7 +178,7 @@ class TestEquality:
         engine.result(node)
         assert engine._bu_result[node] is BOTTOM  # pyright: ignore[reportPrivateUsage]
         # result() falls back to the label's own facts
-        assert classes(engine.result(node)) == {S("x", "y")}
+        assert classes(engine.result(node), node) == {S("x", "y")}
 
     def test_missing_slot_gives_bottom(self) -> None:
         c = FakeLabel("c", ["a"])
@@ -176,7 +194,7 @@ class TestEquality:
         r = FakeLabel("R", ["x", "y"], links={("E1", 0): [("x", "x"), ("y", "y")], ("E2", 0): [("x", "x")]})
         # R is a root and the child of T; as a root its derivations through E2 do not have x = y
         engine = MustEqualityEngine(tree([(top, r, 0), (r, e1, 0), (r, e2, 0)], [top, r], [e1, e2]))
-        assert classes(engine.result(r)) == set()
+        assert classes(engine.result(r), r) == set()
 
     def test_apply(self) -> None:
         leaf = FakeLabel("leaf", ["x", "y", "z"], [eq(sym("y"), sym("z"))])
@@ -184,7 +202,7 @@ class TestEquality:
         (new,) = out.labels
         assert isinstance(new, EqConstrTLab)
         # y and z leave the arguments; the new symbol I1 takes the place of y
-        assert [s.name for s in new.args()] == ["x", "I1"]
+        assert [s.symbol_name() for s in new.args()] == ["x", "I1"]
         assert new.reps == {sym("y"): sym("I1"), sym("z"): sym("I1")}
 
     def test_eq_constr_tlab_from_classes(self) -> None:
@@ -193,7 +211,7 @@ class TestEquality:
         label = FakeLabel("l", ["a", "b1", "c", "d", "b2", "e"])
         classes = [{sym("e"), sym("c"), sym("h")}, {sym("d"), sym("a"), sym("zz")}, {sym("b2"), sym("b1")}]
         new = EqConstrTLab(label, classes)
-        assert [s.name for s in new.args()] == ["I1", "B1", "I2"]
+        assert [s.symbol_name() for s in new.args()] == ["I1", "B1", "I2"]
         assert new.reps == {
             sym("a"): sym("I1"),
             sym("d"): sym("I1"),
@@ -203,37 +221,35 @@ class TestEquality:
             sym("e"): sym("I2"),
         }
         assert new == EqConstrTLab(label, list(reversed(classes)))
-        assert [s.type for s in new.args()] == [sx.Type.Int, sx.Type.Bool, sx.Type.Int]
+        assert [s.symbol_type() for s in new.args()] == [INT, BOOL, INT]
 
     def test_eq_constr_tlab_ignores_singleton_classes(self) -> None:
         label = FakeLabel("l", ["a", "b"])
         new = EqConstrTLab(label, [{sym("a")}, {sym("b"), sym("h")}])
-        assert [s.name for s in new.args()] == ["a", "b"]
+        assert [s.symbol_name() for s in new.args()] == ["a", "b"]
         assert not new.reps
 
     def test_eq_constr_tlab_twice_does_not_reuse_names(self) -> None:
         label = FakeLabel("l", ["a", "b", "c", "d"])
         first = EqConstrTLab(label, [{sym("a"), sym("b")}])
-        assert [s.name for s in first.args()] == ["I1", "c", "d"]
+        assert [s.symbol_name() for s in first.args()] == ["I1", "c", "d"]
         second = EqConstrTLab(first, [{sym("c"), sym("d")}])
-        assert [s.name for s in second.args()] == ["I1", "I2"]
+        assert [s.symbol_name() for s in second.args()] == ["I1", "I2"]
 
     def test_eq_constr_tlab_symbols_keep_the_quantified_ones(self) -> None:
         # h is quantified: it is a symbol of the label, not an argument; the new name skips it too
         label = FakeLabel("l", ["a", "b"], [eq(sym("a"), sym("h")), eq(sym("h"), sym("b"))])
-        assert [s.name for s in label.symbols()] == ["a", "b", "h"]
+        assert [s.symbol_name() for s in label.symbols()] == ["a", "b", "h"]
         new = EqConstrTLab(label, [{sym("a"), sym("b")}])
-        assert [s.name for s in new.args()] == ["I1"]
-        assert [s.name for s in new.symbols()] == ["I1", "h"]
-        assert [s.name for s in new.args(Parent())] == ["p_I1"]
+        assert [s.symbol_name() for s in new.args()] == ["I1"]
+        assert [s.symbol_name() for s in new.symbols()] == ["I1", "h"]
+        assert [s.symbol_name() for s in new.args(Parent())] == ["p_I1"]
 
     def test_eq_constr_tlab_constraints(self) -> None:
-        label = FakeLabel(
-            "l", ["a", "b", "c"], [eq(sym("a"), sym("b")), sx.OpExpr.make(op=sx.Operator.LT, args=(sym("b"), sym("c")))]
-        )
+        label = FakeLabel("l", ["a", "b", "c"], [eq(sym("a"), sym("b")), ps.LT(sym("b"), sym("c"))])
         new = EqConstrTLab(label, [{sym("a"), sym("b")}])
-        assert [c.to_smt() for c in new.constraints()] == ["(< I1 c)"]
-        assert [c.to_smt() for c in new.constraints(Parent())] == ["(< p_I1 p_c)"]
+        assert [c.to_smtlib(daggify=False) for c in new.constraints()] == ["(< I1 c)"]
+        assert [c.to_smtlib(daggify=False) for c in new.constraints(Parent())] == ["(< p_I1 p_c)"]
 
 
 # ============================================================================= constant engine
@@ -242,7 +258,7 @@ class TestEquality:
 class TestConstant:
     def test_const_facts_make(self) -> None:
         x, y, z = sym("x"), sym("y"), sym("z")
-        three, five = sx.Constant.make(value=3), sx.Constant.make(value=5)
+        three, five = ps.Int(3), ps.Int(5)
         f = ConstFacts.make([(x, three), (z, five)], uf.of([(x, y)]))
         assert consts(f) == {"x": 3, "y": 3, "z": 5}
         assert ConstFacts.make([(x, three), (y, five)], uf.of([(x, y)])) is BOTTOM
@@ -260,17 +276,17 @@ class TestConstant:
                 eq(sym("h"), sym("y")),
                 eq(4, sym("h")),
                 sym("b1"),
-                sx.OpExpr.make(op=sx.Operator.NOT, args=(sym("b2"),)),
+                ps.Not(sym("b2")),
             ],
         )
         engine = MustConstantEngine(tree([], [leaf], [leaf]))
-        assert consts(engine.result(leaf)) == {"x": 3, "y": 4, "b1": True, "b2": False}
+        assert consts(engine.result(leaf), leaf) == {"x": 3, "y": 4, "b1": True, "b2": False}
 
     def test_constant_moves_up_an_edge(self) -> None:
         c = FakeLabel("c", ["a"], [eq(sym("a"), 7)])
         r = FakeLabel("r", ["x", "y"], [eq(sym("x"), sym("y"))], links={("c", 0): [("x", "a")]})
         engine = MustConstantEngine(tree([(r, c, 0)], [r], [c]))
-        assert consts(engine.result(r)) == {"x": 7, "y": 7}
+        assert consts(engine.result(r), r) == {"x": 7, "y": 7}
 
     def test_different_constants_in_alternatives_are_lost(self) -> None:
         c1 = FakeLabel("c1", ["a", "b"], [eq(sym("a"), 1), eq(sym("b"), 2)])
@@ -278,14 +294,14 @@ class TestConstant:
         links = [("x", "a"), ("y", "b")]
         r = FakeLabel("r", ["x", "y"], links={("c1", 0): links, ("c2", 0): links})
         engine = MustConstantEngine(tree([(r, c1, 0), (r, c2, 0)], [r], [c1, c2]))
-        assert consts(engine.result(r)) == {"y": 2}
+        assert consts(engine.result(r), r) == {"y": 2}
 
     def test_clash_drops_the_alternative(self) -> None:
         good = FakeLabel("good", ["a"], [eq(sym("a"), 3)])
         bad = FakeLabel("bad", ["a"], [eq(sym("a"), 5)])
         r = FakeLabel("r", ["x"], [eq(sym("x"), 3)], links={("good", 0): [("x", "a")], ("bad", 0): [("x", "a")]})
         engine = MustConstantEngine(tree([(r, good, 0), (r, bad, 0)], [r], [good, bad]))
-        assert consts(engine.result(r)) == {"x": 3}
+        assert consts(engine.result(r), r) == {"x": 3}
         # bad is a leaf with feasible facts, but no complete derivation goes through it
         assert engine._td_result[bad] is BOTTOM  # pyright: ignore[reportPrivateUsage]
 
@@ -302,23 +318,24 @@ class TestConstant:
         engine = MustConstantEngine(tree([(r, leaf, 0)], [r], [leaf]))
         assert engine.result(leaf) is BOTTOM
         assert engine.result(r) == engine.label_facts(r)  # no derivation: the label's own facts
-        out = engine.outputs()
-        assert leaf in out.labels  # a state without derivation is kept unchanged
+        # a state without derivation keeps its constraints, in the same wrapper as the others
+        (new_leaf,) = (s for s in engine.outputs().labels if isinstance(s, ConstConstrTLab) and s.label is leaf)
+        assert not new_leaf.consts
 
     def test_top_down_brings_a_constant_of_a_sibling(self) -> None:
         c1 = FakeLabel("c1", ["u"])
         c2 = FakeLabel("c2", ["s"], [eq(sym("s"), 9)])
         r = FakeLabel("r", ["a"], links={("c1", 0): [("a", "u")], ("c2", 1): [("a", "s")]})
         t = tree([(r, c1, 0), (r, c2, 1)], [r], [c1, c2], arity=2)
-        assert consts(MustConstantEngine(t, top_down=False).result(c1)) == {}
-        assert consts(MustConstantEngine(t).result(c1)) == {"u": 9}
+        assert consts(MustConstantEngine(t, top_down=False).result(c1), c1) == {}
+        assert consts(MustConstantEngine(t).result(c1), c1) == {"u": 9}
 
     def test_list_cycle(self) -> None:
         # L -> L | E; E has x = 0; L copies x and sets y = 1: L has x = 0 and y = 1
         e = FakeLabel("E", ["x"], [eq(sym("x"), 0)])
         node = FakeLabel("L", ["x", "y"], [eq(sym("y"), 1)], links={("L", 0): [("x", "x")], ("E", 0): [("x", "x")]})
         engine = MustConstantEngine(tree([(node, node, 0), (node, e, 0)], [node], [e]))
-        assert consts(engine.result(node)) == {"x": 0, "y": 1}
+        assert consts(engine.result(node), node) == {"x": 0, "y": 1}
 
     def test_constant_on_an_edge(self) -> None:
         c = FakeLabel("c", ["a"])
@@ -326,12 +343,12 @@ class TestConstant:
             "r", ["x"], extra={("c", 0): [eq(sym("x", Parent()), 4), eq(sym("a", Slot(0)), sym("x", Parent()))]}
         )
         engine = MustConstantEngine(tree([(r, c, 0)], [r], [c]))
-        assert consts(engine.result(r)) == {"x": 4}
-        assert consts(engine.result(c)) == {"a": 4}
+        assert consts(engine.result(r), r) == {"x": 4}
+        assert consts(engine.result(c), c) == {"a": 4}
 
     def test_apply(self) -> None:
         leaf = FakeLabel("leaf", ["x", "y"], [eq(sym("y"), 2)])
         (new,) = MustConstantEngine(tree([], [leaf], [leaf])).outputs().labels
         assert isinstance(new, ConstConstrTLab)
-        assert [s.name for s in new.args()] == ["x"]
-        assert new.consts == {sym("y"): sx.Constant.make(value=2)}
+        assert [s.symbol_name() for s in new.args()] == ["x"]
+        assert new.consts == {sym("y"): ps.Int(2)}

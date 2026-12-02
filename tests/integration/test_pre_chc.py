@@ -7,6 +7,8 @@ The system is sat when no input accepted by the precondition leads to a null-poi
 import pytest
 
 from treehornx.analysis.chc.solvers import Status
+from treehornx.feature_flags import FeatureFlags
+from treehornx.symbolic_tree import SPLIT_BY_PARTIAL_BODY
 
 from .config import TestConfig, params, run
 
@@ -36,7 +38,10 @@ CASES = params(
         m=1,
         parent="parent",
         pre="rb",
-        solver="eldarica",
+        # one system per maximal body, with the equality must analysis (bottom-up and top-down)
+        flags=FeatureFlags(split=SPLIT_BY_PARTIAL_BODY, eq_prop=2),
+        # z3 5.3.3 with the Spacer options of PROPOSALS_REPORT.md (Z1)
+        solver="z3_best",
         timeout=1200,
     ),
 )

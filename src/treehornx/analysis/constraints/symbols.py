@@ -1,33 +1,36 @@
 """The symbols of a node of the CHC systems, independent of the place of the node in a clause.
 
 The place of a node in a clause is its `Role`: `Parent()` names its symbols with the prefix `p_`, `Slot(j)` (the
-j-th child) with the prefix `c<j>_`; no role (None) gives the bare names. A `Symbol` identifies one argument of a node
-(or one quantified variable of its constraints) and `with_role(role)` gives the same symbol in another place of a
-clause; every module builds its variables through `Symbol`, so the names have a single definition (`base_name` is
-the bare name, `name` adds the prefix of the role):
+j-th child) with the prefix `c<j>_`; no role (None) gives the bare names. A symbol is a pysmt symbol that identifies
+one argument of a node (or one quantified variable of its constraints), and `with_role(symbol, role)` gives the same
+symbol in another place of a clause. Every module builds its variables through the functions below, so the names have
+a single definition:
 
-* `Symbol.local(id, i, type)`: the data variable `id` at the frame i, `<prefix>v<id>_<i>`;
-* `Symbol.field(id, i, type)`: the data field `id` at the frame i, `<prefix>f<id>_<i>`;
-* `Symbol.pre_node(state, type)`: a component of the state of the precondition automaton at the node,
+* `local(id, i, type)`: the data variable `id` at the frame i, `<prefix>v<id>_<i>`;
+* `field(id, i, type)`: the data field `id` at the frame i, `<prefix>f<id>_<i>`;
+* `pre_state(state, type)`: a component of the state of the precondition automaton at the node,
   `<prefix>pre_n_<state>`;
-* `Symbol.pre_slot(j, state, type)`: the same component of the state of the j-th input child, kept as data of the
+* `pre_slot_state(j, state, type)`: the same component of the state of the j-th input child, kept as data of the
   parent, `<prefix>pre_s<j>_<state>` (`analysis/constraints/pre.py`);
-* `Symbol.post_node(state, type)`, `Symbol.post_child(j, state, type)`, `Symbol.post_trail(p, i, state, type)`: the
-  states of A¬post (`analysis/constraints/post.py`), `<prefix>post_n_<state>`, `<prefix>post_s<j>_<state>`,
+* `post_state(state, type)`, `post_child_state(j, state, type)`, `post_trail_state(p, i, state, type)`: the states
+  of A¬post (`analysis/constraints/post.py`), `<prefix>post_n_<state>`, `<prefix>post_s<j>_<state>`,
   `<prefix>post_t<p>_<i>_<state>`;
-* `Symbol.error(n)`: the error flag of a node after its first n children are collected, `<prefix>e<n>`
-  (`ConstraintsBuilder.error_constraints`, `edge_error_constraints`).
+* `error(n)`: the error flag of a node after its first n children are collected, `<prefix>e<n>`
+  (`ConstraintsBuilder.error_constraints`, `edge_error_constraints`);
+* `variable(name, type)`: any other symbol, `<prefix><name>`.
 
-`<prefix>` is `prefix_of(role)`; no role gives the bare names (`v<id>_<i>`).
+`<prefix>` is `prefix_of(role)`; no role gives the bare names (`v<id>_<i>`). No base name starts with `p_` or
+`c<j>_`, so `with_role` finds the role of a symbol from its name.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
-from treehornx import smt
-from treehornx.intern import intern
+from pysmt import shortcuts as ps
+from pysmt.fnode import FNode
+from pysmt.typing import BOOL, PySMTType
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,72 +59,57 @@ def prefix_of(role: Role | None) -> str:
             return f"c{j}_"
 
 
-@intern
-@dataclass(slots=True, frozen=True)
-class Symbol(smt.Var):
-    base_name: str
-    role: Role | None
+_PREFIX = re.compile(r"p_|c\d+_")
 
-    def __init__(self, base_name: str, type: smt.Type, role: Role | None):
-        name = f"{prefix_of(role)}{base_name}"
-        object.__setattr__(self, "name", name)
-        object.__setattr__(self, "type", type)
-        object.__setattr__(self, "role", role)
-        object.__setattr__(self, "base_name", base_name)
 
-    if TYPE_CHECKING:
+def with_role(symbol: FNode, role: Role | None) -> FNode:
+    """The same symbol in another place of a clause: the prefix of its name is replaced by the prefix of `role`."""
+    name = symbol.symbol_name()
+    match = _PREFIX.match(name)
+    base_name = name[match.end() :] if match else name
+    return variable(base_name, symbol.symbol_type(), role)
 
-        @staticmethod
-        def make(  # pyright: ignore[reportIncompatibleMethodOverride, reportImplicitOverride]
-            *, base_name: str, type: smt.Type, role: Role | None
-        ) -> Symbol: ...
 
-    def with_role(self, role: Role | None) -> Symbol:
-        if role == self.role:
-            return self
-        return Symbol.make(base_name=self.base_name, type=self.type, role=role)
+def variable(name: str, type: PySMTType, role: Role | None = None) -> FNode:
+    return ps.Symbol(f"{prefix_of(role)}{name}", type)
 
-    @staticmethod
-    def variable(name: str, type: smt.Type, role: Role | None = None) -> Symbol:
-        return Symbol.make(base_name=name, type=type, role=role)
 
-    @staticmethod
-    def local(id: int, index: int, type: smt.Type, role: Role | None = None) -> Symbol:
-        base_name = f"v{id}_{index}"
-        return Symbol.make(base_name=base_name, type=type, role=role)
+def local(id: int, index: int, type: PySMTType, role: Role | None = None) -> FNode:
+    """The data variable `id` at the frame `index`."""
+    return variable(f"v{id}_{index}", type, role)
 
-    @staticmethod
-    def field(id: int, index: int, type: smt.Type, role: Role | None = None) -> Symbol:
-        """The data field `id` at the frame `index`."""
-        return Symbol.make(base_name=f"f{id}_{index}", type=type, role=role)
 
-    @staticmethod
-    def pre_state(state: str, type: smt.Type, role: Role | None = None) -> Symbol:
-        """A component of the state of the precondition automaton at the node."""
-        return Symbol.make(base_name=f"pre_n_{state}", type=type, role=role)
+def field(id: int, index: int, type: PySMTType, role: Role | None = None) -> FNode:
+    """The data field `id` at the frame `index`."""
+    return variable(f"f{id}_{index}", type, role)
 
-    @staticmethod
-    def pre_slot_state(j: int, state: str, type: smt.Type, role: Role | None = None) -> Symbol:
-        """The same component of the state of the j-th input child, kept as data of the parent."""
-        return Symbol.make(base_name=f"pre_s{j}_{state}", type=type, role=role)
 
-    @staticmethod
-    def post_state(state: str, type: smt.Type, role: Role | None = None) -> Symbol:
-        """A component of the state of A¬post at the node."""
-        return Symbol.make(base_name=f"post_n_{state}", type=type, role=role)
+def pre_state(state: str, type: PySMTType, role: Role | None = None) -> FNode:
+    """A component of the state of the precondition automaton at the node."""
+    return variable(f"pre_n_{state}", type, role)
 
-    @staticmethod
-    def post_child_state(j: int, state: str, type: smt.Type, role: Role | None = None) -> Symbol:
-        """A component of the state of A¬post at the j-th structural child."""
-        return Symbol.make(base_name=f"post_s{j}_{state}", type=type, role=role)
 
-    @staticmethod
-    def post_trail_state(p: int, i: int, state: str, type: smt.Type, role: Role | None = None) -> Symbol:
-        """A component of the state of A¬post carried by the trail of the pointer `p` at the frame `i`."""
-        return Symbol.make(base_name=f"post_t{p}_{i}_{state}", type=type, role=role)
+def pre_slot_state(j: int, state: str, type: PySMTType, role: Role | None = None) -> FNode:
+    """The same component of the state of the j-th input child, kept as data of the parent."""
+    return variable(f"pre_s{j}_{state}", type, role)
 
-    @staticmethod
-    def error(n: int, role: Role | None = None) -> Symbol:
-        """The error flag of a node after its first `n` children are collected (`e<n>`). It is not an argument of
-        `ConstrTLab.args`: `ConstrTLab.apply` adds it, so the phases never touch it."""
-        return Symbol.make(base_name=f"e{n}", type=smt.Type.Bool, role=role)
+
+def post_state(state: str, type: PySMTType, role: Role | None = None) -> FNode:
+    """A component of the state of A¬post at the node."""
+    return variable(f"post_n_{state}", type, role)
+
+
+def post_child_state(j: int, state: str, type: PySMTType, role: Role | None = None) -> FNode:
+    """A component of the state of A¬post at the j-th structural child."""
+    return variable(f"post_s{j}_{state}", type, role)
+
+
+def post_trail_state(p: int, i: int, state: str, type: PySMTType, role: Role | None = None) -> FNode:
+    """A component of the state of A¬post carried by the trail of the pointer `p` at the frame `i`."""
+    return variable(f"post_t{p}_{i}_{state}", type, role)
+
+
+def error(n: int, role: Role | None = None) -> FNode:
+    """The error flag of a node after its first `n` children are collected (`e<n>`). It is not an argument of
+    `ConstrTLab.args`: `ConstrTLab.apply` adds it, so the phases never touch it."""
+    return variable(f"e{n}", BOOL, role)

@@ -6,24 +6,29 @@ concrete states, so it has more facts. `BOTTOM` (⊥) is `false`: no derivation 
 * `meet` (⊓): the conjunction of the facts of one derivation (a parent, a child and their edge). It returns `BOTTOM`
   when the facts clash (for example, two different constants in one class).
 * `join` (⊔): the facts common to alternative derivations. It never clashes.
-* `project`: forgets the symbols outside the given ones (the value goes up).
-* `with_role`: renames the symbols of a value to a role (`None`, `Parent()`, `Slot(j)`).
+* `up(e, f)`: what the child of the edge `e`, with the facts `f`, and the edge tell about the parent, on the symbols
+  of the parent.
+* `down(e, f)`: what the parent of the edge `e`, with the facts `f`, and the edge tell about the child, on the symbols
+  of the child.
+
+Every value of the engine is on the symbols of one state, so the engine never renames a symbol: the subclasses
+translate the facts across an edge in `up` and `down` (`ClauseMustEngine` does it with the roles of the clauses).
 
 **Bottom-up pass.** `_bu_result[s]` holds in every finite derivation of the subtree of `s`. A leaf has its own facts.
 For the other states, the engine starts from the facts of `s` and takes its slots one at a time, in index order. For
-slot j, each alternative child c gives the meet of the current value, the result of c and the facts of the edge,
-projected onto the arguments of `s`; an alternative that clashes is dropped. The join of the alternatives is the
-current value for the next slot. A slot with no alternative left gives `BOTTOM`.
+slot j, each alternative child c gives the meet of the current value and `up` of the result of c; an alternative that
+clashes is dropped. The join of the alternatives is the current value for the next slot. A slot with no alternative
+left gives `BOTTOM`.
 
 **Top-down pass** (with `top_down`). `_td_result[s]` holds in every complete derivation, from a root down to leaves,
 that contains `s` (its context and its subtree). A root has the empty context, so it keeps its bottom-up result. For
-the other states, each parent p (slot j) gives the meet of the top-down result of p, the bottom-up result of `s` and
-the facts of the edge, projected onto the arguments of `s`. The result is the join over the parents. The bottom-up
-result of `s` is met with each context before the join: this is more precise than a meet after the join, and the
-facts of the siblings reach `s` through the bottom-up result of its parent.
+the other states, each parent p (slot j) gives the meet of the bottom-up result of `s` and `down` of the top-down
+result of p. The result is the join over the parents. The bottom-up result of `s` is met with each context before the
+join: this is more precise than a meet after the join, and the facts of the siblings reach `s` through the bottom-up
+result of its parent.
 
 Both passes compute a least fixpoint: the values start at `BOTTOM` and only go up. When a result changes, the states
-that read it are computed again. The subclasses must make `meet`, `join` and `project` monotone, and F must have no
+that read it are computed again. The subclasses must make `meet`, `join`, `up` and `down` monotone, and F must have no
 infinite ascending chains, otherwise the fixpoint may not terminate on trees with cycles.
 
 `result(s)` is the top-down result of `s` when there is one, else its bottom-up result, else the facts of `s`.
@@ -35,15 +40,12 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Generic, Iterable, TypeVar, final
-
-from typing_extensions import override
+from typing import TYPE_CHECKING, Callable, Generic, Iterable, TypeVar
 
 from treehornx.analysis.commons.ConstrTLab import ConstrTLab
-from treehornx.analysis.constraints.symbols import Parent, Role, Slot
-from treehornx.symbolic_tree import Edge, SymbolicTree
 from treehornx.intern import intern
-from treehornx.smt import Var
+from treehornx.symbolic_tree import Edge, SymbolicTree
+
 
 F = TypeVar("F")
 
@@ -90,12 +92,14 @@ class MustEngine(ABC, Generic[F]):
         """⊔: the facts common to all of `ds` (alternative derivations)."""
 
     @abstractmethod
-    def project(self, f: F, variables: Iterable[Var]) -> F:
-        """The facts of `f` on `variables` only (the others are forgotten)."""
+    def up(self, e: Edge[ConstrTLab], child: F) -> F | Bottom:
+        """The facts on the arguments of `e.parent` that follow from `child` (facts of `e.child`) and the edge;
+        `BOTTOM` when they clash."""
 
     @abstractmethod
-    def with_role(self, facts: F, role: Role | None) -> F:
-        """`facts` with their symbols renamed to `role`."""
+    def down(self, e: Edge[ConstrTLab], parent: F) -> F | Bottom:
+        """The facts on the arguments of `e.child` that follow from `parent` (facts of `e.parent`) and the edge;
+        `BOTTOM` when they clash."""
 
     @abstractmethod
     def apply(self, s: ConstrTLab, d: F) -> ConstrTLab:
@@ -107,13 +111,8 @@ class MustEngine(ABC, Generic[F]):
         type of the other outputs."""
 
     @abstractmethod
-    def label_facts(self, lab: ConstrTLab, role: Role | None = None) -> F | Bottom:
-        """The facts of the constraints of `lab`, with the symbols of `role`; `BOTTOM` when they clash."""
-
-    @abstractmethod
-    def edge_facts(self, e: Edge[ConstrTLab]) -> F | Bottom:
-        """The facts of the consistency constraints of `e` (parent with `Parent()`, child with `Slot(e.j)`); `BOTTOM`
-        when they clash."""
+    def label_facts(self, lab: ConstrTLab) -> F | Bottom:
+        """The facts of the constraints of `lab`, on its arguments; `BOTTOM` when they clash."""
 
     def _meet(self, *facts: F | Bottom) -> F | Bottom:
         """`meet` extended to `BOTTOM`: `BOTTOM` when one of `facts` is `BOTTOM`."""
@@ -138,8 +137,11 @@ class MustEngine(ABC, Generic[F]):
             return a is b
         return self.equal(a, b)
 
-    def _with_role(self, facts: F | Bottom, role: Role | None) -> F | Bottom:
-        return BOTTOM if isinstance(facts, Bottom) else self.with_role(facts, role)
+    def _up(self, e: Edge[ConstrTLab], child: F | Bottom) -> F | Bottom:
+        return BOTTOM if isinstance(child, Bottom) else self.up(e, child)
+
+    def _down(self, e: Edge[ConstrTLab], parent: F | Bottom) -> F | Bottom:
+        return BOTTOM if isinstance(parent, Bottom) else self.down(e, parent)
 
     def _bu_init(self) -> None:
         self._bu_result = {
@@ -152,24 +154,20 @@ class MustEngine(ABC, Generic[F]):
             self._parent_slot_by_child.setdefault(edge.child, set()).add((edge.parent, edge.j))
 
     def _bu_compute_state(self, parent: ConstrTLab) -> F | Bottom:
-        current: F | Bottom = self.label_facts(parent, Parent())
+        current = self.label_facts(parent)
         if isinstance(current, Bottom):
             return BOTTOM  # the constraints of the parent clash
         for j in range(self.tree.arity):
             alternatives: list[F | Bottom] = []
             for child in self._children_by_parent_slot.get((parent, j), ()):
-                alt = self._meet(
-                    current,
-                    self._with_role(self._bu_result[child], Slot(j)),
-                    self.edge_facts(Edge(parent, child, j)),
-                )
+                alt = self._meet(current, self._up(Edge(parent, child, j), self._bu_result[child]))
                 if isinstance(alt, Bottom):
                     continue  # the child cannot complete the parent
-                alternatives.append(self.project(alt, parent.args(Parent())))
+                alternatives.append(alt)
             current = self._join(*alternatives)
             if isinstance(current, Bottom):
                 return BOTTOM
-        return self._with_role(current, None)
+        return current
 
     def _td_init(self) -> None:
         self._td_result = {
@@ -184,14 +182,11 @@ class MustEngine(ABC, Generic[F]):
             return BOTTOM  # no finite derivation below the child
         alternatives: list[F | Bottom] = []
         for parent, j in self._parent_slot_by_child.get(child, ()):
-            alt = self._meet(
-                self._with_role(self._td_result[parent], Parent()),  # BOTTOM when the parent is not reached
-                self._with_role(bu, Slot(j)),
-                self.edge_facts(Edge(parent, child, j)),
-            )
+            # BOTTOM when the parent is not reached
+            alt = self._meet(bu, self._down(Edge(parent, child, j), self._td_result[parent]))
             if isinstance(alt, Bottom):
                 continue
-            alternatives.append(self.with_role(self.project(alt, child.args(Slot(j))), None))
+            alternatives.append(alt)
         return self._join(*alternatives)
 
     def _worklist(

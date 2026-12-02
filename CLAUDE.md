@@ -11,9 +11,9 @@ check** of the output tree (Sec. 7, the S predicate over output states, `--post`
 ## Commands
 
 Dependencies are managed with `uv`. The project runs on PyPy 3.11 (`.python-version`), so code must stay 3.11-compatible:
-no PEP 695 generics/`type` aliases, `override` comes from `typing_extensions`. There is no SMT library dependency:
-quantifier-free terms are the in-house `smt` package, clauses the in-house `analysis/chc/smt` package, and solvers run as
-external processes.
+no PEP 695 generics/`type` aliases, `override` comes from `typing_extensions`. Terms and clauses are pysmt formulas
+(`FNode`); pysmt has no type hints, so its stubs are in `typings/pysmt` (`stubPath`): when pyright reports an unknown
+pysmt member, annotate the stub. Solvers run as external processes.
 
 ```bash
 uv sync                                   # install
@@ -38,15 +38,15 @@ uv run python scripts/benchmarks.py [--only SUBSTR] [--timeout S] [--out FILE.cs
   `--solvers-dir` and falls back to `PATH`. `PortfolioSolver` writes the system to a temporary file and races golem,
   z3 and eldarica on it (first sat/unsat wins, the others' process groups are killed); golem has no timeout flag, so
   it is killed when the timeout expires.
-- Terms carry their own types and predicates their own signatures, so several systems can be built in one process
-  without resetting any environment. Terms are interned in weak pools (identity equality, `src/treehornx/intern.py`);
-  `tests/reset_env.py::reset_env()` (test helper, with `snapshot`/`restore`) empties them, after which older terms are no longer equal to new ones.
+- pysmt hash-conses the terms in the formula manager of its current environment (identity equality), so several
+  systems can be built in one process without resetting it. A symbol name has one type in an environment (pysmt raises
+  on a redefinition with another type). `tests/reset_env.py::reset_env()` (test helper, with `snapshot`/`restore` on
+  pysmt's environment stack) gives a fresh environment, after which older terms are no longer equal to new ones.
 - Interning: `@intern` (`treehornx/intern.py`) on a frozen dataclass makes the constructor raise and adds the
   keyword-only `X.make(field=...)`, which returns the live instance with the same fields (key = field values in
   parameter order + their types, so `True`/`1` and keyword order do not matter; weak pool; optional static
   `__intern_args__` normalizes the arguments; `reset_pool(cls)`, `pool_of(cls)`). Pyright does not see `make`:
-  each class declares its signature under `TYPE_CHECKING`. Interned classes: `Constant`, `Var`, `OpExpr`,
-  `Predicate`, `Application`, `Clause`, `Lab`, `TLab`.
+  each class declares its signature under `TYPE_CHECKING`. Interned classes: `Lab`, `TLab`.
 - `docs/replicating_benchmarks.md` explains how to reproduce the paper benchmarks (they were produced on the `post`
   branch).
 - Tree-shape tests: `tests/integration/test_tree_shape.py` (`*_shape_*` programs, each also checked memory safe;
@@ -129,28 +129,36 @@ uv run python scripts/benchmarks.py [--only SUBSTR] [--timeout S] [--out FILE.cs
      consistency `pre_s<j> = child's pre_n`. Without `--pre` the phase is not applied (every input accepted).
    - `eq_phase(tree, level)` → `EqConstrTLab(label, classes)`: must analysis of the var = var conjuncts by
      `abstract_interpretation/MustEqualityEngine.py` on `abstract_interpretation/MustEngine.py` (see below). Its fact is
-     a `networkx.utils.UnionFind` (`utils/union_find.py`, with `of`, `join`, `meet`, `transform`, `restrict`,
-     `partition`, `equal`; the module names the operations by the order on facts, the engine by the order on concrete
-     states, so the engine's `meet` is `union_find.join` and the engine's `join` is `union_find.meet`).
-     `EqConstrTLab` takes `Iterable[set[Symbol]]` and builds its mapping: every class of two or more arguments leaves
+     a `networkx.utils.UnionFind[int]` on the positions of the state's arguments (`i` is `lab.args()[i]`;
+     `utils/union_find.py`, with `of`, `join`, `meet`, `transform`, `restrict`, `partition`, `equal`; the module names
+     the operations by the order on facts, the engine by the order on concrete states, so the engine's `meet` is
+     `union_find.join` and the engine's `join` is `union_find.meet`). `apply` turns the classes of positions back into
+     sets of argument symbols. `EqConstrTLab` takes `Iterable[set[FNode]]` and builds its mapping: every class of two or more arguments leaves
      the arguments and is replaced by a new symbol (`commons.symbol_generator`: `I<k>` for Int, `B<k>` for Bool, names
      already in the arguments are skipped) that takes the place of the first symbol of the class. `level` is accepted
      and ignored.
-   - `const_phase(tree, level)` → `ConstConstrTLab(label, consts)`: `MustConstantEngine`, whose fact is `ConstFacts`
-     (`consts`: variable → constant, closed under `eqs`, a `UnionFind` of the var = var facts that moves the constants
-     across edges). The symbols equal to a constant leave the arguments. Two constants in one class are a clash: the
+   - `const_phase(tree, level)` → `ConstConstrTLab(label, consts)`: `MustConstantEngine`, whose fact is `ConstFacts[int]`
+     (`consts`: position → constant, closed under `eqs`, a `UnionFind[int]` of the var = var facts that moves the
+     constants across edges; `ConstFacts[V]` is generic, with `restrict` and `transform`). The symbols equal to a constant leave the arguments. Two constants in one class are a clash: the
      meet is `BOTTOM`, the alternative is dropped, and a label without a feasible derivation keeps its state unchanged
      in `outputs()`.
    `MustEngine[F]` (`abstract_interpretation/MustEngine.py`) uses the order of concrete states: `BOTTOM` is `false` (no
    derivation, found yet), `meet` (⊓) is the conjunction of the facts of one derivation (parent, child, edge; it may
-   return `BOTTOM`), `join` (⊔) the facts common to the alternatives of a slot, `project` forgets symbols, `with_role`
-   renames them to `None`/`Parent()`/`Slot(j)`; `equal` compares two facts (the worklist uses it, override it when F has
-   no value equality). Bottom-up pass: a leaf has its own facts, a state meets the facts of its label, of each
-   alternative child and of the edge, projects them onto its arguments and joins the alternatives of each slot in
-   index order. Top-down pass (`top_down`, default True): a root keeps its bottom-up result; a state joins, over its
-   parents, the meet of the parent's top-down result, its own bottom-up result and the edge (so the facts of the
-   siblings reach it through the parent). Both passes are least fixpoints from `BOTTOM`; `result(label)` is the top-down
-   result, else the bottom-up one, else the facts of the label. `EqConstrTLab` and `ConstConstrTLab` substitute the
+   return `BOTTOM`), `join` (⊔) the facts common to the alternatives of a slot, `up(e, f)`/`down(e, f)` the facts
+   that the child/parent of the edge `e` (with facts `f`) and the edge give on the symbols of the other node;
+   `equal` compares two facts (the worklist uses it, override it when F has no value equality); `label_facts(lab)` the
+   facts of a label on its arguments. Every value is on one state, so the engine knows no role. Both analyses extend
+   `MustEngine` directly and work on numbers, not symbols: `numbering(symbols)` (`MustEqualityEngine.py`) gives the
+   i-th symbol the number `i` and the other symbols of the constraints (the quantified ones) new numbers after them.
+   `label_facts` numbers `lab.args()` and keeps `0 … k-1`; `edge_facts(e)` numbers the parent's arguments (role
+   `Parent()`) `0 … n-1` and the child's (role `Slot(j)`) `n … n+m-1` in the consistency constraints. `up` shifts the
+   child's facts by `n`, meets them with the edge and keeps `0 … n-1`; `down` meets the parent's facts with the edge,
+   keeps `n … n+m-1` and shifts them back by `-n`. Bottom-up pass: a leaf has its own facts, a state meets
+   the facts of its label with `up` of each alternative child and joins the alternatives of each slot in index order.
+   Top-down pass (`top_down`, default True): a root keeps its bottom-up result; a state joins, over its parents, the
+   meet of its own bottom-up result and `down` of the parent's top-down result (so the facts of the siblings reach it
+   through the parent). Both passes are least fixpoints from `BOTTOM`; `result(label)` is the top-down
+   result, else the bottom-up one, else the facts of the label (`outputs()` reads it). `EqConstrTLab` and `ConstConstrTLab` substitute the
    symbols of their `mapping` (by a symbol or a constant) in the constraints of `label` and in `rename`.
    `pipeline.py::preprocess(tree, flags)` applies eq then const (`--eq-prop`, `--const-prop`); the CLI order is
    lift (builder with `pre` for `--pre`, `not_post` for `--post`) → pre → eq → const, then `--split`, then the runner.
@@ -168,13 +176,15 @@ uv run python scripts/benchmarks.py [--only SUBSTR] [--timeout S] [--out FILE.cs
    Automata are in `analysis/chc/sdta/SDTAContext.py` + `psi.py` (`bst`, `bst_strict`, `sll_sorted`, `sll_sorted_strict`,
    `avl`, `rb`). The ψ functions hard-code the field names (`next`, `left`, `right`, `data`), so input programs
    must use them.
-6. **Solve** — `smt/terms.py` (imported as `from treehornx import smt as sx`) holds the quantifier-free terms
-   (`Var`, `Constant`, `OpExpr`, no predicates; operators are built as `sx.OpExpr.make(op=sx.Operator.X, args=(...))`, `sx.Max`
-   builds the `ite` chain). `analysis/chc/smt/sexpr.py` builds the CHC layer on them (`Predicate`, `Application`, `Clause`,
-   and `CHCSystem`, which prints a `HORN` script declaring only the predicates used). Every class of both layers
-   is `@intern` (`X.make(...)`, one weak pool per class); `intern.reset_pool(cls)` empties one pool,
-   `tests/reset_env.py::reset_env` all of them (tests only);
-   `analysis/chc/smt/preprocess.py` has `substitute`/`simplify`/`conjuncts`/`fresh_var`. `analysis/chc/solvers` pipes the
+6. **Solve** — the terms are pysmt formulas, built with `from pysmt import shortcuts as ps` (`ps.Plus`,
+   `ps.EqualsOrIff`, `ps.Int`, `ps.Max`, …; types `INT`/`BOOL` of `pysmt.typing`). pysmt has no integer `div`/`mod`, so
+   the C operators `/` and `%` are rejected (`ConstraintsBuilder._BINARY_OPS`). The symbols of a node are pysmt symbols
+   built by the functions of `analysis/constraints/symbols.py` (`local`, `field`, `pre_state`, …, `error`), one per
+   kind of argument; `with_role` replaces the role prefix of a symbol's name. A predicate is a pysmt function symbol (`FunctionType(BOOL, types)`), an application
+   `ps.Function`, a clause the formula `body → head` (`analysis/chc/system.py::clause`, head `FALSE()` for a query);
+   `CHCSystem` prints a `HORN` script declaring only the predicates used, each clause under a `forall` of its free
+   non-predicate symbols. Substitution and simplification are pysmt's `FNode.substitute`/`FNode.simplify`, the
+   conjuncts `pysmt.rewritings.conjunctive_partition` (`commons.non_trivial_conjuncts`). `analysis/chc/solvers` pipes the
    script into `z3 -in` (`Z3Solver`) or `eld -in` (`EldaricaSolver`) and returns `Status` SAT/UNSAT/UNKNOWN.
    **sat = safe, unsat = an error is reachable.** One system is built per exit status (ERR, OOM, LABEL_OVERFLOW)
    that the enumeration actually reaches; unreached ones are reported as "trivially" safe without calling a solver.
@@ -287,8 +297,8 @@ everything. The implementation follows the paper's "Efficient Implementation" fu
 
 - `src/treehornx/analysis/` is the parent package of the analyses: `chc` (the CHC encoding described above), `commons`
   (`ConstrTLab`, `symbol_generator`), `constraints`, `engines` (the generic symbolic engine and tree) and
-  `abstract_interpretation` (`MustEngine` and the equality and constant must analyses). The quantifier-free
-  terms (`smt`) stay at the top level, next to `analysis`.
+  `abstract_interpretation` (`MustEngine` and the equality and constant must analyses). The terms are pysmt
+  formulas (no in-house term package).
 - `notes/predicates.md` (+ `notes/rsc/*.png`) is the reference list of the paper's predicates/formulas the engine
   implements; consult it alongside the PDF when touching a `step_*` method.
 - The entry points are `analysis/chc/Lab/system.py::build_lab` and the `make_system` of `analysis/chc/pre`,

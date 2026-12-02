@@ -6,8 +6,10 @@ from typing import Any, Callable, Iterator
 
 import pytest
 import z3  # pyright: ignore[reportMissingTypeStubs]
+from pysmt import shortcuts as ps
+from pysmt.fnode import FNode
+from pysmt.typing import BOOL, INT
 
-from treehornx import smt as sx
 from treehornx.analysis.constraints.sdta.psi import not_psi_rb_struct, psi_rb, rb_struct_error_psiF, root_is_black
 from treehornx.analysis.constraints.sdta.SDTAContext import (
     SDTAContext,
@@ -51,32 +53,32 @@ def black_height(tree: Tree, red: dict[int, bool]) -> int | None:
 
 def run_psi(
     tree: Tree, red: dict[int, bool], key: dict[int, int], counter: Iterator[int]
-) -> tuple[list[sx.SExpr], dict[str, sx.SExpr] | None]:
+) -> tuple[list[FNode], dict[str, FNode] | None]:
     """Constraints of the automaton run on `tree` and the state of its root."""
     if tree is None:
         return [], None
     left_constraints, left_state = run_psi(tree[0], red, key, counter)
     right_constraints, right_state = run_psi(tree[1], red, key, counter)
     i = next(counter)
-    state: dict[str, sx.SExpr] = {
-        "min": sx.Var.make(name=f"min{i}", type=sx.Type.Int),
-        "max": sx.Var.make(name=f"max{i}", type=sx.Type.Int),
-        "data": sx.Var.make(name=f"data{i}", type=sx.Type.Int),
-        "black_height": sx.Var.make(name=f"black_height{i}", type=sx.Type.Int),
-        "red": sx.Var.make(name=f"red{i}", type=sx.Type.Bool),
+    state: dict[str, FNode] = {
+        "min": ps.Symbol(f"min{i}", INT),
+        "max": ps.Symbol(f"max{i}", INT),
+        "data": ps.Symbol(f"data{i}", INT),
+        "black_height": ps.Symbol(f"black_height{i}", INT),
+        "red": ps.Symbol(f"red{i}", BOOL),
     }
-    fields: dict[str, sx.SExpr] = {
-        "data": sx.Constant.make(value=key[id(tree)]),
-        "red": sx.Constant.make(value=red[id(tree)]),
+    fields: dict[str, FNode] = {
+        "data": ps.Int(key[id(tree)]),
+        "red": ps.Bool(red[id(tree)]),
     }
     psi = psi_rb({"left": left_state, "right": right_state}, fields, state)
     return [*left_constraints, *right_constraints, psi], state
 
 
-def is_sat(formula: sx.SExpr) -> bool:
-    declarations = "".join(f"(declare-const {v.name} {v.type.value})" for v in set(formula.free_variables()))
+def is_sat(formula: FNode) -> bool:
+    declarations = "".join(f"(declare-const {v.symbol_name()} {v.symbol_type()})" for v in formula.get_free_variables())
     solver: Any = z3.Solver()
-    solver.from_string(f"{declarations}(assert {formula.to_smt()})")
+    solver.from_string(f"{declarations}(assert {formula.to_smtlib(daggify=False)})")
     return bool(solver.check() == z3.sat)
 
 
@@ -95,12 +97,12 @@ def test_psi_rb_matches_reference(tree: Tree, colours: tuple[bool, ...]) -> None
     constraints, root = run_psi(tree, red, key, itertools.count())
     assert root is not None
     expected = black_height(tree, red) is not None and not red[id(tree)]
-    assert is_sat(sx.OpExpr.make(op=sx.Operator.AND, args=(*constraints, root_is_black(root)))) == expected
+    assert is_sat(ps.And(*constraints, root_is_black(root))) == expected
 
 
 def run_not_psi_struct(
     tree: Tree, red: dict[int, bool], counter: Iterator[int]
-) -> tuple[list[sx.SExpr], dict[str, sx.SExpr] | None]:
+) -> tuple[list[FNode], dict[str, FNode] | None]:
     """Constraints of the run of not_psi_rb_struct on `tree` and the state of its root. The data are decreasing in
     order (not a BST): the automaton must not read them."""
     if tree is None:
@@ -108,12 +110,12 @@ def run_not_psi_struct(
     left_constraints, left_state = run_not_psi_struct(tree[0], red, counter)
     right_constraints, right_state = run_not_psi_struct(tree[1], red, counter)
     i = next(counter)
-    state: dict[str, sx.SExpr] = {
-        "black_height": sx.Var.make(name=f"black_height{i}", type=sx.Type.Int),
-        "red": sx.Var.make(name=f"red{i}", type=sx.Type.Bool),
-        "error": sx.Var.make(name=f"error{i}", type=sx.Type.Bool),
+    state: dict[str, FNode] = {
+        "black_height": ps.Symbol(f"black_height{i}", INT),
+        "red": ps.Symbol(f"red{i}", BOOL),
+        "error": ps.Symbol(f"error{i}", BOOL),
     }
-    fields: dict[str, sx.SExpr] = {"data": sx.Constant.make(value=-i), "red": sx.Constant.make(value=red[id(tree)])}
+    fields: dict[str, FNode] = {"data": ps.Int(-i), "red": ps.Bool(red[id(tree)])}
     psi = not_psi_rb_struct({"left": left_state, "right": right_state}, fields, state)
     return [*left_constraints, *right_constraints, psi], state
 
@@ -126,17 +128,10 @@ def test_not_psi_rb_struct_matches_reference(tree: Tree, colours: tuple[bool, ..
     constraints, root = run_not_psi_struct(tree, red, itertools.count())
     assert root is not None
     is_rb = black_height(tree, red) is not None and not red[id(tree)]
-    run = sx.OpExpr.make(op=sx.Operator.AND, args=constraints)
+    run = ps.And(constraints)
     assert is_sat(run)
-    assert is_sat(sx.OpExpr.make(op=sx.Operator.AND, args=(run, rb_struct_error_psiF(root)))) == (not is_rb)
-    assert (
-        is_sat(
-            sx.OpExpr.make(
-                op=sx.Operator.AND, args=(run, sx.OpExpr.make(op=sx.Operator.NOT, args=(rb_struct_error_psiF(root),)))
-            )
-        )
-        == is_rb
-    )
+    assert is_sat(ps.And(run, rb_struct_error_psiF(root))) == (not is_rb)
+    assert is_sat(ps.And(run, ps.Not(rb_struct_error_psiF(root)))) == is_rb
 
 
 def red_rule(tree: Tree, red: dict[int, bool]) -> bool:
@@ -177,18 +172,17 @@ RB_PARTS = [
 
 def run_ctx(
     ctx: SDTAContext, tree: Tree, red: dict[int, bool], counter: Iterator[int]
-) -> tuple[list[sx.SExpr], dict[str, sx.SExpr] | None]:
+) -> tuple[list[FNode], dict[str, FNode] | None]:
     """Constraints of the run of `ctx` on `tree` and the state of its root, data decreasing in order (not a BST)."""
     if tree is None:
         return [], None
     left_constraints, left_state = run_ctx(ctx, tree[0], red, counter)
     right_constraints, right_state = run_ctx(ctx, tree[1], red, counter)
     i = next(counter)
-    state: dict[str, sx.SExpr] = {
-        name: sx.Var.make(name=f"{name}{i}", type=sx.Type.Int if kind == "int" else sx.Type.Bool)
-        for name, kind in ctx.states.items()
+    state: dict[str, FNode] = {
+        name: ps.Symbol(f"{name}{i}", INT if kind == "int" else BOOL) for name, kind in ctx.states.items()
     }
-    fields: dict[str, sx.SExpr] = {"data": sx.Constant.make(value=-i), "red": sx.Constant.make(value=red[id(tree)])}
+    fields: dict[str, FNode] = {"data": ps.Int(-i), "red": ps.Bool(red[id(tree)])}
     psi = ctx.psi({"left": left_state, "right": right_state}, fields, state)
     return [*left_constraints, *right_constraints, psi], state
 
@@ -207,9 +201,7 @@ def test_negated_rb_parts_match_reference(
     ctx = make_ctx()
     constraints, root = run_ctx(ctx, tree, red, itertools.count())
     assert root is not None
-    run = sx.OpExpr.make(op=sx.Operator.AND, args=constraints)
+    run = ps.And(constraints)
     assert is_sat(run)
-    assert is_sat(sx.OpExpr.make(op=sx.Operator.AND, args=(run, ctx.psiF(root)))) == (not holds(tree, red))
-    assert is_sat(
-        sx.OpExpr.make(op=sx.Operator.AND, args=(run, sx.OpExpr.make(op=sx.Operator.NOT, args=(ctx.psiF(root),))))
-    ) == holds(tree, red)
+    assert is_sat(ps.And(run, ctx.psiF(root))) == (not holds(tree, red))
+    assert is_sat(ps.And(run, ps.Not(ctx.psiF(root)))) == holds(tree, red)

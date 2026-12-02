@@ -1,32 +1,63 @@
-from collections import defaultdict
-from dataclasses import dataclass, field
 import shutil
 import tempfile
+from collections import defaultdict
+from dataclasses import dataclass, field
 from typing import IO, Iterable
 
-from treehornx.symbolic_tree import Edge, SymbolicTree
+from pysmt import shortcuts as ps
+from pysmt.fnode import FNode
+from pysmt.smtlib.commands import DECLARE_FUN
+from pysmt.smtlib.script import SmtLibCommand
+
 from treehornx.analysis.commons.ConstrTLab import ConstrTLab
-from treehornx.analysis.constraints.symbols import Parent, Slot, Symbol
+from treehornx.analysis.constraints.symbols import Parent, Slot, error
 from treehornx.enum_models.labels import get_tlab_id
-from treehornx.smt.sexpr import Application, Clause, Predicate
+from treehornx.symbolic_tree import Edge, SymbolicTree
 
 
-def write_horn(clauses: Iterable[Clause], out: IO[str]) -> None:
+def clause(head: FNode, body: Iterable[FNode]) -> FNode:
+    """The Horn clause `body → head` as a pysmt formula, `head` is `FALSE()` for a query. Its free variables (the
+    predicates excluded) are universally quantified when it is printed."""
+    return ps.Implies(ps.And(list(body)), head)
+
+
+def is_query(clause: FNode) -> bool:
+    return clause.arg(1).is_false()
+
+
+def predicates(clause: FNode) -> list[FNode]:
+    """The predicates (function symbols) applied in `clause`."""
+    return [s for s in clause.get_free_variables() if s.symbol_type().is_function_type()]
+
+
+def clause_to_smt(clause: FNode) -> str:
+    """`(assert (forall (...) clause))` over the free variables of `clause` that are not predicates."""
+    variables = sorted(
+        (s for s in clause.get_free_variables() if not s.symbol_type().is_function_type()), key=FNode.symbol_name
+    )
+    return f"(assert {ps.ForAll(variables, clause).to_smtlib(daggify=False)})"
+
+
+def declaration(predicate: FNode) -> str:
+    return SmtLibCommand(DECLARE_FUN, [predicate]).serialize_to_string(daggify=False)
+
+
+def write_horn(clauses: Iterable[FNode], out: IO[str]) -> None:
     """Writes the HORN script of `clauses`, declaring the predicates they use.
 
     The clauses are consumed once: each one is spooled to a temporary file while the used predicates are
     collected, then copied after the declarations, so a lazily generated system is never held in memory."""
-    used: dict[str, Predicate] = {}
+    used: dict[str, FNode] = {}
     with tempfile.TemporaryFile("w+") as spool:
-        for clause in clauses:
-            for app in clause.applications():
-                used.setdefault(app.predicate.name, app.predicate)
-            spool.write(clause.to_smt())
+        for c in clauses:
+            for predicate in predicates(c):
+                used.setdefault(predicate.symbol_name(), predicate)
+            spool.write(clause_to_smt(c))
             spool.write("\n")
 
         out.write("(set-logic HORN)\n")
         for name in sorted(used):
-            out.write(used[name].smt_declaration())
+            out.write(declaration(used[name]))
             out.write("\n")
         out.write("\n")
         spool.seek(0)
@@ -36,12 +67,12 @@ def write_horn(clauses: Iterable[Clause], out: IO[str]) -> None:
 
 @dataclass
 class CHCSystem:
-    predicates: list[Predicate] = field(default_factory=list[Predicate])
-    clauses: list[Clause] = field(default_factory=list[Clause])
+    predicates: list[FNode] = field(default_factory=list[FNode])
+    clauses: list[FNode] = field(default_factory=list[FNode])
 
-    def queries(self) -> list[Clause]:
+    def queries(self) -> list[FNode]:
         """The clauses with head False, in order."""
-        return [clause for clause in self.clauses if clause.head is False]
+        return [c for c in self.clauses if is_query(c)]
 
     def write(self, out: IO[str]) -> None:
         write_horn(self.clauses, out)
@@ -50,10 +81,10 @@ class CHCSystem:
         """The SMT-LIB script of the system, only the predicates used by some clause are declared."""
         clauses = self.clauses
         lines = ["(set-logic HORN)"]
-        used = {app.predicate.name: app.predicate for clause in clauses for app in clause.applications()}
-        lines += [used[name].smt_declaration() for name in sorted(used)]
+        used = {p.symbol_name(): p for c in clauses for p in predicates(c)}
+        lines += [declaration(used[name]) for name in sorted(used)]
         lines.append("")
-        lines += [clause.to_smt() for clause in clauses]
+        lines += [clause_to_smt(c) for c in clauses]
         lines.append("(check-sat)")
         return "\n".join(lines) + "\n"
 
@@ -79,10 +110,10 @@ class CHCSystem:
         for edge in tree.edges:
             children[edge.parent][edge.j].append(edge.child)
 
-        def apply(label: ConstrTLab, n: int, role: Parent | Slot | None = None) -> Application:
+        def apply(label: ConstrTLab, n: int, role: Parent | Slot | None = None) -> FNode:
             return label.apply(role, f"{ids[label]}_{n}")
 
-        def edge_clause(edge: Edge[ConstrTLab]) -> Clause:
+        def edge_clause(edge: Edge[ConstrTLab]) -> FNode:
             parent, child, j = edge.parent, edge.child, edge.j
             body = [
                 apply(parent, j, Parent()),
@@ -90,13 +121,13 @@ class CHCSystem:
                 *ConstrTLab.consistency_constraints(parent, child, j),
                 *ConstrTLab.edge_error_constraints(parent, child, j),
             ]
-            return Clause.make(head=apply(parent, j + 1, Parent()), body=body)
+            return clause(apply(parent, j + 1, Parent()), body)
 
-        clauses: list[Clause] = []
+        clauses: list[FNode] = []
         for label in labels:
             start = arity if label in tree.leaves else 0
             body = [*label.constraints(), *label.error_constraints(start)]
-            clauses.append(Clause.make(head=apply(label, start), body=body))
+            clauses.append(clause(apply(label, start), body))
             by_slot = children.get(label)
             if by_slot is None:
                 continue
@@ -106,8 +137,8 @@ class CHCSystem:
 
         for root in labels:
             if root in tree.roots:
-                body = [apply(root, arity), Symbol.error(arity)]
-                clauses.append(Clause.make(head=False, body=body))
+                body = [apply(root, arity), error(arity)]
+                clauses.append(clause(ps.FALSE(), body))
 
-        predicates = {app.predicate.name: app.predicate for clause in clauses for app in clause.applications()}
-        return CHCSystem(predicates=list(predicates.values()), clauses=clauses)
+        used = {p.symbol_name(): p for c in clauses for p in predicates(c)}
+        return CHCSystem(predicates=list(used.values()), clauses=clauses)

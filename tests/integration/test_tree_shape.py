@@ -4,13 +4,11 @@ to an output reachable from the root that is not a tree. Every program here is m
 
 import pytest
 
-from treehornx.analysis.chc import TreeShape
 from treehornx.analysis.chc.solvers import Status
 from treehornx.enum_models.labels import is_initial
 from treehornx.enum_models.tainting import BoolPlus
-from treehornx.parser import parse_file
 
-from .config import C_FILES, TestConfig, params, run
+from .config import TestConfig, load, make_env, params, run, tainting
 
 
 SAT, UNSAT = Status.SAT, Status.UNSAT
@@ -156,8 +154,7 @@ def test_tree_shape(config: TestConfig) -> None:
 @pytest.mark.parametrize("config", SAFE, ids=[c.program for c in SAFE])
 def test_safe_outputs_are_reconstructed(config: TestConfig) -> None:
     """A safe verdict is not vacuous: some final root is queried and some output root is tainted ⊤+."""
-    function = parse_file(str(C_FILES / f"{config.program}.c"))
-    shape = TreeShape.build_tree_shape(function, function.node.k, config.m, config.n)
+    _, shape = tainting(make_env(load(config.program), config.m, config.n))
     assert any(is_initial(label.lab) for label in shape.labels)
     assert any(label.taint_node is BoolPlus.TopPlus for label in shape.labels)
 

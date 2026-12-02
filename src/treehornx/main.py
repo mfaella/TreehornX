@@ -14,6 +14,25 @@ import typer
 from humanfriendly import format_timespan
 
 from treehornx import ir
+from treehornx.analysis.abstract_interpretation import MustConstantEngine, MustEqualityEngine
+from treehornx.analysis.chc.solvers import (
+    CHCSolver,
+    EldaricaSolver,
+    GolemSolver,
+    PortfolioSolver,
+    SolverError,
+    Status,
+    Z3Solver,
+)
+from treehornx.analysis.chc.system import CHCSystem, predicates
+from treehornx.analysis.commons.ConstrTLab import ConstrTLab
+from treehornx.analysis.constraints.ConstraintsBuilder import ConstraintsBuilder
+from treehornx.analysis.constraints.errors import (
+    memory_label_error,
+    post_label_error,
+    shape_edge_error,
+    shape_label_error,
+)
 from treehornx.analysis.constraints.sdta.SDTAContext import (
     SDTAContext,
     avl_ctx,
@@ -38,33 +57,14 @@ from treehornx.analysis.constraints.sdta.SDTAContext import (
     sll_sorted_ctx,
     sll_sorted_strict_ctx,
 )
-from treehornx.analysis.abstract_interpretation import MustConstantEngine, MustEqualityEngine
-from treehornx.analysis.chc.system import CHCSystem
-from treehornx.analysis.commons.ConstrTLab import ConstrTLab
-from treehornx.analysis.constraints.ConstraintsBuilder import ConstraintsBuilder
-from treehornx.analysis.constraints.errors import (
-    memory_label_error,
-    post_label_error,
-    shape_edge_error,
-    shape_label_error,
-)
 from treehornx.enum_models.enviroment import Env
 from treehornx.enum_models.helpers import label_exit
-from treehornx.enum_models.LabEngine import LabEngine
 from treehornx.enum_models.labels import ExitCode, TLab
+from treehornx.enum_models.LabEngine import LabEngine
 from treehornx.enum_models.TaintingEngine import TaintingEngine
-from treehornx.analysis.chc.solvers import (
-    CHCSolver,
-    EldaricaSolver,
-    GolemSolver,
-    PortfolioSolver,
-    SolverError,
-    Status,
-    Z3Solver,
-)
-from treehornx.symbolic_tree import NO_SPLIT, SymbolicTree, ordered
 from treehornx.feature_flags import FeatureFlags
 from treehornx.parser import SubsetError, parse_file
+from treehornx.symbolic_tree import NO_SPLIT, SymbolicTree, ordered
 from treehornx.tui import console, critical, error, fail, info, progress, success, warning
 
 
@@ -312,7 +312,7 @@ def display_outcome(check: str, status: Status) -> None:
 
 def system_counts(system: CHCSystem) -> tuple[int, int, int]:
     """The predicates used, the clauses (queries included) and the queries of `system`."""
-    used = {app.predicate for clause in system.clauses for app in clause.applications()}
+    used = {p for c in system.clauses for p in predicates(c)}
     return len(used), len(system.clauses), len(system.queries())
 
 
