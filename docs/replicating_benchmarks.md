@@ -99,5 +99,5 @@ plus overall stats such as `number_of_labels`, `longest_label_len`, and
 To reproduce a subset of results or add new ones, edit the
 `benchamrks_config` list in `scripts/benchmarks.py`: each `BenchmarkConfig`
 takes the C file to analyze plus optional `n`, `m`, `c` label-generation
-parameters, a `pre_ctx`/`post_ctx` (from `treehornx.chc.SDTAContext`), and a
+parameters, a `pre_ctx`/`post_ctx` (from `treehornx.analysis.chc.SDTAContext`), and a
 `solver` override.

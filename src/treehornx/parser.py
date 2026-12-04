@@ -64,7 +64,7 @@ class SubsetError(Exception):
 def _strip_preprocessor_and_comments(src: str) -> str:
     """Remove comments and ``#`` lines, preserving line numbers."""
 
-    def blank(m: re.Match) -> str:
+    def blank(m: re.Match[str]) -> str:
         return re.sub(r"[^\n]", " ", m.group(0))
 
     src = re.sub(r"/\*.*?\*/", blank, src, flags=re.S)
@@ -107,6 +107,7 @@ class _Lowering:
         self.labels: List[_Label] = []
         self.named_labels: Dict[str, _Label] = {}
         self.loops: List[Tuple[_Label, _Label]] = []  # (break, continue)
+        self.jumps: Dict[int, _Label] = {}  # pc of a Goto/IfGoto -> its target, resolved by _finish
 
     # ------------------------------------------------------------------ top
     def run(self) -> ir.Function:
@@ -162,9 +163,9 @@ class _Lowering:
         ):
             raise SubsetError("the program must start with 'struct NAME { ... };'", decl)
         st = decl.type
-        self.struct_name = st.name
         if not st.name:
             raise SubsetError("the node struct must be named", decl)
+        self.struct_name = st.name
         for f in st.decls:
             if f.name in self.data_fields or f.name in self.ptr_fields:
                 raise SubsetError(f"duplicate field '{f.name}'", f)
@@ -185,23 +186,27 @@ class _Lowering:
             and ret.type.names == ["void"]
         ):
             raise SubsetError("the function must return void", fdef.decl)
-        params = fdecl.args.params if fdecl.args else []
-        if len(params) != 1 or not isinstance(params[0], c_ast.Decl):
+        params: List[c_ast.Node] = fdecl.args.params if fdecl.args else []
+        p = params[0] if len(params) == 1 else None
+        if not isinstance(p, c_ast.Decl) or p.name is None:
             raise SubsetError(
                 f"the function must take exactly one parameter, the root 'struct {self.struct_name} *'", fdef.decl
             )
-        p = params[0]
         if self._classify(p.type, f"parameter '{p.name}'") != "ptr":
             raise SubsetError(f"the parameter must be 'struct {self.struct_name} *'", p)
         self.ptr_vars[p.name] = 0
         return fdef.decl.name
 
     def _body(self, body: c_ast.Compound) -> None:
-        items = body.block_items or []
+        items: List[c_ast.Node] = body.block_items or []
         inits: List[Tuple[c_ast.Node, c_ast.Node]] = []
         i = 0
-        while i < len(items) and isinstance(items[i], c_ast.Decl):
+        while i < len(items):
             d = items[i]
+            if not isinstance(d, c_ast.Decl):
+                break
+            if d.name is None:
+                raise SubsetError("a declaration must name a variable", d)
             if d.name in self.ptr_vars or d.name in self.data_vars:
                 raise SubsetError(f"redeclaration of '{d.name}'", d)
             if d.name in ("NULL", "true", "false", "malloc", "free"):
@@ -231,6 +236,11 @@ class _Lowering:
     def _place(self, lab: _Label) -> None:
         lab.pc = len(self.code)
 
+    def _goto(self, lab: _Label, cond: Optional[ir.Cond] = None) -> None:
+        """Emit ``goto lab`` (``if cond goto lab``); the target is set by :meth:`_finish`."""
+        self.jumps[len(self.code)] = lab
+        self._emit(ir.Goto(-1) if cond is None else ir.IfGoto(cond, -1))
+
     def _finish(self) -> List[ir.Stmt]:
         for name, lab in self.named_labels.items():
             if lab.pc is None:
@@ -239,9 +249,10 @@ class _Lowering:
         if not self.code or not isinstance(self.code[-1], ir.Exit) or any(l.pc == end for l in self.labels):
             self.code.append(ir.Exit())
         out: List[ir.Stmt] = []
-        for s in self.code:
-            if isinstance(s, (ir.IfGoto, ir.Goto)) and isinstance(s.target, _Label):
-                s = replace(s, target=s.target.pc)
+        for pc, s in enumerate(self.code):
+            if pc in self.jumps:
+                assert isinstance(s, (ir.IfGoto, ir.Goto)) and self.jumps[pc].pc is not None
+                s = replace(s, target=self.jumps[pc].pc)
             out.append(s)
         return out
 
@@ -274,7 +285,7 @@ class _Lowering:
             self._stmt(n.iftrue)
             if n.iffalse is not None:
                 l_end = self._new_label()
-                self._emit(ir.Goto(l_end))
+                self._goto(l_end)
                 self._place(l_else)
                 self._stmt(n.iffalse)
                 self._place(l_end)
@@ -285,7 +296,7 @@ class _Lowering:
             self._place(top)
             self._jump(n.cond, end, False)
             self._loop_body(n.stmt, end, top)
-            self._emit(ir.Goto(top))
+            self._goto(top)
             self._place(end)
         elif isinstance(n, c_ast.DoWhile):
             top, cont, end = self._new_label(), self._new_label(), self._new_label()
@@ -307,16 +318,16 @@ class _Lowering:
             self._place(cont)
             if n.next is not None:
                 self._stmt(n.next)
-            self._emit(ir.Goto(top))
+            self._goto(top)
             self._place(end)
         elif isinstance(n, c_ast.Break):
             if not self.loops:
                 raise SubsetError("'break' outside of a loop", n)
-            self._emit(ir.Goto(self.loops[-1][0]))
+            self._goto(self.loops[-1][0])
         elif isinstance(n, c_ast.Continue):
             if not self.loops:
                 raise SubsetError("'continue' outside of a loop", n)
-            self._emit(ir.Goto(self.loops[-1][1]))
+            self._goto(self.loops[-1][1])
         elif isinstance(n, c_ast.Return):
             if n.expr is not None:
                 raise SubsetError("'return' must not carry a value", n)
@@ -328,11 +339,11 @@ class _Lowering:
             self._place(lab)
             self._stmt(n.stmt)
         elif isinstance(n, c_ast.Goto):
-            self._emit(ir.Goto(self._named(n.name)))
+            self._goto(self._named(n.name))
         else:
             raise SubsetError(f"unsupported statement ({type(n).__name__})", n)
 
-    def _loop_body(self, body, brk: _Label, cont: _Label) -> None:
+    def _loop_body(self, body: c_ast.Node, brk: _Label, cont: _Label) -> None:
         self.loops.append((brk, cont))
         self._stmt(body)
         self.loops.pop()
@@ -345,7 +356,7 @@ class _Lowering:
     def _call_stmt(self, n: c_ast.FuncCall) -> None:
         fname = n.name.name if isinstance(n.name, c_ast.ID) else None
         if fname == "free":
-            args = n.args.exprs if n.args else []
+            args: List[c_ast.Node] = n.args.exprs if n.args else []
             if len(args) != 1:
                 raise SubsetError("free takes exactly one argument", n)
             self._emit(ir.Free(self._ptr_var(args[0], "argument of free")))
@@ -379,7 +390,7 @@ class _Lowering:
             return
         raise SubsetError("left-hand side must be a variable or 'p->field'", lhs)
 
-    def _assign_ptr(self, p: int, rhs: c_ast.Node, at) -> None:
+    def _assign_ptr(self, p: int, rhs: c_ast.Node, at: c_ast.Node) -> None:
         if self._is_null(rhs):
             self._emit(ir.AssignNil(p))
         elif isinstance(rhs, c_ast.ID) and rhs.name in self.ptr_vars:
@@ -399,7 +410,7 @@ class _Lowering:
                 rhs,
             )
 
-    def _assign_data(self, name: str, rhs: c_ast.Node, at) -> None:
+    def _assign_data(self, name: str, rhs: c_ast.Node, at: c_ast.Node) -> None:
         d, dtype = self.data_vars[name]
         if isinstance(rhs, c_ast.StructRef):
             q, kind, fid = self._field(rhs)
@@ -425,7 +436,7 @@ class _Lowering:
         self._check(t, dtype, rhs, f"'{name}'")
         self._emit(ir.AssignData(d, e))
 
-    def _compound(self, lhs: c_ast.Node, op: str, rhs: c_ast.Node, at) -> None:
+    def _compound(self, lhs: c_ast.Node, op: str, rhs: c_ast.Node, at: c_ast.Node) -> None:
         if not (isinstance(lhs, c_ast.ID) and lhs.name in self.data_vars):
             raise SubsetError("compound assignment / ++ / -- only apply to data variables", at)
         d, dtype = self.data_vars[lhs.name]
@@ -466,7 +477,7 @@ class _Lowering:
             n = n.expr
         if not (isinstance(n, c_ast.FuncCall) and isinstance(n.name, c_ast.ID) and n.name.name == "malloc"):
             return False
-        args = n.args.exprs if n.args else []
+        args: List[c_ast.Node] = n.args.exprs if n.args else []
         ok = (
             len(args) == 1
             and isinstance(args[0], c_ast.UnaryOp)
@@ -540,9 +551,9 @@ class _Lowering:
             c = ir.DataCond(e) if when else ir.negate(ir.DataCond(e))
             if isinstance(c.expr, ir.Const):  # constant folding
                 if c.expr.value:
-                    self._emit(ir.Goto(target))
+                    self._goto(target)
                 return
-            self._emit(ir.IfGoto(c, target))
+            self._goto(target, c)
             return
         if isinstance(n, c_ast.BinaryOp) and n.op in _LOGIC:
             short = n.op == "||"  # value that short-circuits
@@ -566,7 +577,7 @@ class _Lowering:
                 "(load fields into variables first)",
                 n,
             )
-        self._emit(ir.IfGoto(c if when else ir.negate(c), target))
+        self._goto(target, c if when else ir.negate(c))
 
     # -------------------------------------------------- data expressions
     def _atom(self, n: c_ast.Node) -> Tuple[ir.Atom, DataType]:

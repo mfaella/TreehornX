@@ -15,6 +15,7 @@ from typing import Callable, Iterable, TypeVar
 
 import networkx as nx
 
+
 T = TypeVar("T")
 R = TypeVar("R")
 

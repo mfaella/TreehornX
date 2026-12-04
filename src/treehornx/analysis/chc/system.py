@@ -1,5 +1,7 @@
+import itertools
 import shutil
 import tempfile
+import weakref
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import IO, Iterable
@@ -8,11 +10,29 @@ from pysmt import shortcuts as ps
 from pysmt.fnode import FNode
 from pysmt.smtlib.commands import DECLARE_FUN
 from pysmt.smtlib.script import SmtLibCommand
+from pysmt.typing import PySMTType
 
 from treehornx.analysis.commons.ConstrTLab import ConstrTLab
 from treehornx.analysis.constraints.symbols import Parent, Slot, error
 from treehornx.enum_models.labels import get_tlab_id
 from treehornx.symbolic_tree import Edge, SymbolicTree
+
+
+_predicate_ids: "weakref.WeakKeyDictionary[ConstrTLab, dict[tuple[PySMTType, ...], int]]" = weakref.WeakKeyDictionary()
+_next_predicate_id = itertools.count()
+
+
+def predicate_id(label: ConstrTLab) -> int:
+    """The id of the predicates of `label`, the same in every system of the process: a pysmt symbol name has one type
+    in an environment, so two labels with other arguments (for example in two systems of one `--split`) never share
+    a name. An equal label (same type and key) with the same argument types has the same id as long as one of them
+    is alive; equal labels of two checks (other builders) can have other arguments, so they get other ids."""
+    by_types = _predicate_ids.setdefault(label, {})
+    types = tuple(label.arg_types())
+    label_id = by_types.get(types)
+    if label_id is None:
+        label_id = by_types[types] = next(_next_predicate_id)
+    return label_id
 
 
 def clause(head: FNode, body: Iterable[FNode]) -> FNode:
@@ -90,8 +110,9 @@ class CHCSystem:
 
     @staticmethod
     def from_tree(tree: SymbolicTree[ConstrTLab]) -> "CHCSystem":
-        """The CHC system of `tree`. Every label L has the predicates `THX<id>_<n>` (n = 0 .. arity): the
-        arguments of L and the error flag after its first n children are collected (`ConstrTLab.apply`).
+        """The CHC system of `tree`. Every label L has the predicates `THX<id>_<n>` (n = 0 .. arity, id =
+        `predicate_id(L)`): the arguments of L and the error flag after its first n children are collected
+        (`ConstrTLab.apply`).
 
         * base, L with children: `constraints(L) ∧ e0 = error(L) → THX<L>_0`;
         * leaf L: `constraints(L) ∧ e<a> = error(L) → THX<L>_<a>`, a = arity;
@@ -102,7 +123,7 @@ class CHCSystem:
         sat = no error is reachable."""
         arity = tree.arity
         labels = sorted(tree.labels, key=lambda label: get_tlab_id(label.tlab))
-        ids: dict[ConstrTLab, int] = {label: i for i, label in enumerate(labels)}
+        ids: dict[ConstrTLab, int] = {label: predicate_id(label) for label in labels}
 
         children: defaultdict[ConstrTLab, defaultdict[int, list[ConstrTLab]]] = defaultdict(
             lambda: defaultdict(list[ConstrTLab])

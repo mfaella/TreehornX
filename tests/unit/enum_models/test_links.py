@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from treehornx.enum_models.frame import Here, Rewind, Up
+from treehornx.enum_models.enviroment import Env
+from treehornx.enum_models.labels import Here, Lab, Rewind, Up
 from treehornx.enum_models.LabEngine import LabEngine
 from treehornx.parser import parse_file
 
@@ -16,13 +17,15 @@ N = 24
 @pytest.fixture(scope="module")
 def engine() -> LabEngine:
     function = parse_file(str(C_FILES / "bst_safe_reenter_child.c"))
-    engine = LabEngine(function.node.k, 0, n=N, function=function)
-    engine.whole()
-    return engine
+    return LabEngine(Env(function, len(function.node.pointer_fields), 0, N))
 
 
 def pointer(engine: LabEngine, name: str) -> int:
-    return next(p.id for p in engine.function.pointer_vars if p.name == name)
+    return next(p.id for p in engine.func.pointer_vars if p.name == name)
+
+
+def labels(engine: LabEngine) -> list[Lab]:
+    return [state.lab for state in engine.whole().labels]
 
 
 def test_reentering_child_does_not_flag_its_own_update(engine: LabEngine) -> None:
@@ -31,7 +34,7 @@ def test_reentering_child_does_not_flag_its_own_update(engine: LabEngine) -> Non
     y = pointer(engine, "y")
     reentries = [
         label[c + 1]
-        for label in (state.lab for state in engine._states)
+        for label in labels(engine)
         for c in range(2, len(label))
         if label[c].event == Here(y) and label[c].prev == Up() and label[c].next == Up() and label[c + 1].prev == Up()
     ]
@@ -43,7 +46,7 @@ def test_reentering_child_does_not_flag_its_own_update(engine: LabEngine) -> Non
 def test_rewind_for_y_stops_in_the_child(engine: LabEngine) -> None:
     """d = y->data finds y in L without rewinding out of it again."""
     y = pointer(engine, "y")
-    for label in (state.lab for state in engine._states):
+    for label in labels(engine):
         frames = list(label)
         for c, f in enumerate(frames[:-1], start=1):
             if f.event == Here(y):

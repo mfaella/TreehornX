@@ -2,9 +2,9 @@ from pathlib import Path
 
 import pytest
 
-from treehornx.enum_models.frame import Down, Internal, Up
+from treehornx.enum_models.enviroment import Env
 from treehornx.enum_models.helpers import frames_with_prev, linked_frames
-from treehornx.enum_models.labels import is_initial
+from treehornx.enum_models.labels import Down, Internal, Up, is_initial
 from treehornx.enum_models.LabEngine import LabEngine
 from treehornx.parser import parse_file
 
@@ -17,14 +17,12 @@ N = 24
 def engine(request: pytest.FixtureRequest) -> LabEngine:
     program, m = request.param
     function = parse_file(str(C_FILES / f"{program}.c"))
-    engine = LabEngine(function.node.k, m, n=N, function=function)
-    engine.whole()
-    return engine
+    return LabEngine(Env(function, len(function.node.pointer_fields), m, N))
 
 
 def test_next_agrees_with_internal_steps(engine: LabEngine) -> None:
     """A frame followed by an internal step in its label predicted that step, and only that one."""
-    for state in engine._states:
+    for state in engine.whole().labels:
         label = state.lab
         start = 2 if is_initial(label) else 1
         for i in range(start + 1, len(label)):
@@ -33,22 +31,22 @@ def test_next_agrees_with_internal_steps(engine: LabEngine) -> None:
 
 def test_left_frames_have_a_next(engine: LabEngine) -> None:
     """Every frame below the top of a label has been left by the lace, so its direction was predicted."""
-    for state in engine._states:
+    for state in engine.whole().labels:
         label = state.lab
         for i in range(2, len(label)):
             assert label[i].next is not None, (label, i)
 
 
 def test_predicted_internal_step_exists(engine: LabEngine) -> None:
-    for state in engine._states:
+    for state in engine.whole().labels:
         label = state.lab
         if engine.is_continuos(label) and label.frame.next == Internal():
-            assert engine.step_int(state) is not None, label
+            assert engine.step_int_lab(label) is not None, label
 
 
 def test_every_arrival_is_linked(engine: LabEngine) -> None:
     """Each frame of a pair entered from the other node is linked to the frame that sent the lace there."""
-    for pair in engine._edges:
+    for pair in engine.whole().edges:
         parent, child, j = pair.parent.lab, pair.child.lab, pair.j
         links = list(linked_frames(parent, child, j))
         assert {c for _, c in links if child[c].prev == Up()} == set(frames_with_prev(child, Up()))

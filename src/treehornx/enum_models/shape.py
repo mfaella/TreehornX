@@ -20,11 +20,11 @@ Every merge is an error: both trails come from seeds of tainted nodes or from pÌ
 from collections import Counter
 from enum import Enum
 
-from treehornx.symbolic_tree import Edge
 from treehornx.enum_models.helpers import field_trails, last_upd, points_here
 from treehornx.enum_models.labels import TLab, untainted
 from treehornx.enum_models.tainting import TaintPtrCoord
 from treehornx.enum_models.TaintingEngine import TaintingEngine
+from treehornx.symbolic_tree import Edge
 
 
 class ShapeError(Enum):

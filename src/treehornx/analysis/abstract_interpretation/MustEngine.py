@@ -31,8 +31,12 @@ Both passes compute a least fixpoint: the values start at `BOTTOM` and only go u
 that read it are computed again. The subclasses must make `meet`, `join`, `up` and `down` monotone, and F must have no
 infinite ascending chains, otherwise the fixpoint may not terminate on trees with cycles.
 
+**Cache.** `up` and `down` are pure: the engine stores their results by the edge and the facts (`fact_key`), so a
+state computed again recomputes only the edges whose facts changed. `cache_hits` counts the results reused.
+
 `result(s)` is the top-down result of `s` when there is one, else its bottom-up result, else the facts of `s`.
-`outputs()` replaces every state `s` with `apply(s, result(s))`.
+`outputs()` replaces every state `s` with `apply(s, result(s))`. With `prune`, it first drops the states and edges in
+no feasible derivation (`feasible()`).
 """
 
 from __future__ import annotations
@@ -40,7 +44,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Generic, Iterable, TypeVar
+from typing import TYPE_CHECKING, Callable, Generic, Hashable, Iterable, TypeVar
 
 from treehornx.analysis.commons.ConstrTLab import ConstrTLab
 from treehornx.intern import intern
@@ -70,6 +74,8 @@ class MustEngine(ABC, Generic[F]):
     """The input: the states and the edges to visit."""
     top_down: bool = True
     """After the bottom-up pass, also run the top-down pass (the facts of the complete derivations of each state)."""
+    prune: bool = field(default=False, kw_only=True)
+    """`outputs()` keeps only the states and edges of `feasible()`."""
 
     _fixed: bool = field(default=False, init=False)
     _bu_result: dict[ConstrTLab, F | Bottom] = field(init=False)
@@ -82,6 +88,16 @@ class MustEngine(ABC, Generic[F]):
     """(parent, j) → the alternative children of slot j."""
     _parent_slot_by_child: dict[ConstrTLab, set[tuple[ConstrTLab, int]]] = field(init=False)
     """child → the pairs (parent, j) where it is the child of slot j."""
+    _up_cache: dict[tuple[Edge[ConstrTLab], Hashable], F | Bottom] = field(
+        init=False, default_factory=dict[tuple[Edge[ConstrTLab], Hashable], "F | Bottom"]
+    )
+    """(edge, key of the child's facts) → `up`."""
+    _down_cache: dict[tuple[Edge[ConstrTLab], Hashable], F | Bottom] = field(
+        init=False, default_factory=dict[tuple[Edge[ConstrTLab], Hashable], "F | Bottom"]
+    )
+    """(edge, key of the parent's facts) → `down`."""
+    cache_hits: int = field(default=0, init=False)
+    """The `up` and `down` results reused from the caches."""
 
     @abstractmethod
     def meet(self, *ds: F) -> F | Bottom:
@@ -128,6 +144,11 @@ class MustEngine(ABC, Generic[F]):
             return BOTTOM
         return self.join(*values)
 
+    def fact_key(self, f: F) -> Hashable:
+        """A hashable value of `f`: equal facts (`equal`) have equal keys (by default `f`; override it when F has no
+        value hash). The keys of the caches of `up` and `down`; the cached results must not be modified."""
+        return f
+
     def equal(self, a: F, b: F) -> bool:
         """True when `a` and `b` are the same facts (by default `==`; override it when F has no value equality)."""
         return a == b
@@ -137,11 +158,25 @@ class MustEngine(ABC, Generic[F]):
             return a is b
         return self.equal(a, b)
 
+    def _cached(
+        self,
+        cache: dict[tuple[Edge[ConstrTLab], Hashable], F | Bottom],
+        e: Edge[ConstrTLab],
+        f: F,
+        compute: Callable[[Edge[ConstrTLab], F], F | Bottom],
+    ) -> F | Bottom:
+        key = (e, self.fact_key(f))
+        if key in cache:
+            self.cache_hits += 1
+            return cache[key]
+        result = cache[key] = compute(e, f)
+        return result
+
     def _up(self, e: Edge[ConstrTLab], child: F | Bottom) -> F | Bottom:
-        return BOTTOM if isinstance(child, Bottom) else self.up(e, child)
+        return BOTTOM if isinstance(child, Bottom) else self._cached(self._up_cache, e, child, self.up)
 
     def _down(self, e: Edge[ConstrTLab], parent: F | Bottom) -> F | Bottom:
-        return BOTTOM if isinstance(parent, Bottom) else self.down(e, parent)
+        return BOTTOM if isinstance(parent, Bottom) else self._cached(self._down_cache, e, parent, self.down)
 
     def _bu_init(self) -> None:
         self._bu_result = {
@@ -254,10 +289,39 @@ class MustEngine(ABC, Generic[F]):
             return bu
         return self.label_facts(label)
 
+    def _feasible_state(self, s: ConstrTLab) -> bool:
+        if isinstance(self._bu_result[s], Bottom):
+            return False  # no finite derivation of its subtree
+        return not (self.top_down and isinstance(self._td_result[s], Bottom))  # no complete derivation through it
+
+    def _feasible_edge(self, e: Edge[ConstrTLab]) -> bool:
+        return (
+            self._feasible_state(e.parent)
+            and self._feasible_state(e.child)
+            and not isinstance(self._up(e, self._bu_result[e.child]), Bottom)
+        )
+
+    def feasible(self) -> SymbolicTree[ConstrTLab]:
+        """`tree` without the states and edges in no feasible derivation, then without what no longer composes a
+        finite tree from a root (`SymbolicTree.filter_edges`). A state is dropped when its bottom-up result is
+        `BOTTOM` or, with `top_down`, its top-down result; an edge when one of its states is dropped or `up` of the
+        child's result is `BOTTOM`. A derivation through a dropped state or edge has unsat constraints, so its clauses
+        derive nothing and the verdict does not change."""
+        if not self._fixed:
+            self._fix()
+        kept = SymbolicTree(
+            frozenset(filter(self._feasible_edge, self.tree.edges)),
+            frozenset(filter(self._feasible_state, self.tree.roots)),
+            self.tree.arity,
+            frozenset(filter(self._feasible_state, self.tree.leaves)),
+        )
+        return kept.filter_edges(lambda _: True)
+
     def outputs(self) -> SymbolicTree[ConstrTLab]:
         def rewrite(s: ConstrTLab) -> ConstrTLab:
             d = self.result(s)
             # a state without a feasible derivation keeps its constraints, in the same wrapper as the others
             return self.apply(s, self.no_facts() if isinstance(d, Bottom) else d)
 
-        return self.tree.map(lambda _, s: rewrite(s))
+        tree = self.feasible() if self.prune else self.tree
+        return tree.map(lambda _, s: rewrite(s))

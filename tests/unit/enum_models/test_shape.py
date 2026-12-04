@@ -4,9 +4,11 @@ from pathlib import Path
 
 import pytest
 
+from treehornx.enum_models.enviroment import Env
 from treehornx.enum_models.LabEngine import LabEngine
 from treehornx.enum_models.shape import ShapeError, label_errors, pair_errors
 from treehornx.enum_models.TaintingEngine import TaintingEngine
+from treehornx.main import without_memory_errors
 from treehornx.parser import parse_file
 
 
@@ -16,7 +18,8 @@ N = 24
 
 def shape_errors(program: str, m: int) -> set[ShapeError]:
     function = parse_file(str(C_FILES / f"{program}.c"))
-    engine = TaintingEngine(LabEngine(function.node.k, m, n=N, function=function))
+    env = Env(function, len(function.node.pointer_fields), m, N)
+    engine = TaintingEngine.from_lab(without_memory_errors(LabEngine(env).finals(), env), env)
     shape = engine.finals()
     errors = {e for label in shape.labels for e in label_errors(engine, label)}
     return errors | {e for pair in shape.edges for e in pair_errors(engine, pair)}

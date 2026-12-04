@@ -21,7 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 from functools import cached_property
-from typing import Iterator, List, Tuple, Union
+from typing import Iterator, List, Tuple, Union, overload
 
 from typing_extensions import override
 
@@ -117,6 +117,10 @@ HeapCond = Union[PtrEq, IsNil, FieldIsNil]
 Cond = Union[PtrEq, IsNil, FieldIsNil, DataCond]
 
 
+@overload
+def negate(c: HeapCond) -> HeapCond: ...
+@overload
+def negate(c: DataCond) -> DataCond: ...
 def negate(c: Cond) -> Cond:
     if isinstance(c, PtrEq):
         return PtrEq(c.left, c.right, not c.negated)
@@ -444,7 +448,9 @@ class Function:
         return f"({s})" if isinstance(e, (BinOp, UnOp)) else s
 
     def fmt_cond(self, c: Cond) -> str:
-        def p(i: int): return self.pointer_vars[i].name
+        def p(i: int):
+            return self.pointer_vars[i].name
+
         if isinstance(c, PtrEq):
             return f"{p(c.left)} {'!=' if c.negated else '=='} {p(c.right)}"
         if isinstance(c, IsNil):
@@ -455,10 +461,18 @@ class Function:
         return self.fmt_expr(c.expr)
 
     def fmt_stmt(self, s: Stmt) -> str:
-        def p(i: int): return self.pointer_vars[i].name
-        def d(i: int): return self.data_vars[i].name
-        def pf(i: int): return self.node.pointer_fields[i].name
-        def df(i: int): return self.node.data_fields[i].name
+        def p(i: int):
+            return self.pointer_vars[i].name
+
+        def d(i: int):
+            return self.data_vars[i].name
+
+        def pf(i: int):
+            return self.node.pointer_fields[i].name
+
+        def df(i: int):
+            return self.node.data_fields[i].name
+
         if isinstance(s, AssignData):
             return f"{d(s.target)} := {self.fmt_expr(s.expr)}"
         if isinstance(s, AssignCond):
@@ -485,7 +499,7 @@ class Function:
             return f"if {self.fmt_cond(s.cond)} goto {s.target}"
         if isinstance(s, Goto):
             return f"goto {s.target}"
-        if isinstance(s, Exit): # pyright: ignore[reportUnnecessaryIsInstance]
+        if isinstance(s, Exit):  # pyright: ignore[reportUnnecessaryIsInstance]
             return "exit"
         raise TypeError(s)
 

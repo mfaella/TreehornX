@@ -24,8 +24,8 @@ from typing import Iterable, Union
 
 from typing_extensions import override
 
-from treehornx.symbolic_tree import Edge, SymbolicTree
 from treehornx.enum_models.labels import TLab
+from treehornx.symbolic_tree import Edge, SymbolicTree
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,19 +104,13 @@ class SymbolicExecutionEngine(ABC):
         return self.tree.arity
 
     @abstractmethod
-    def step_up(self, edge: Edge[TLab], /) -> Edge[TLab] | None: ...
+    def step_up(self, edge: Edge[TLab], /) -> Iterable[TLab]: ...
 
     @abstractmethod
-    def step_down(self, edge: Edge[TLab], /) -> Edge[TLab] | None: ...
+    def step_down(self, edge: Edge[TLab], /) -> Iterable[TLab]: ...
 
     @abstractmethod
-    def step_int(self, state: TLab, /) -> Iterable[TLab] | None: ...
-
-    def _step_up_wrapper(self, edge: Edge[TLab], /) -> Edge[TLab] | None:
-        return self.step_up(edge)
-
-    def _step_down_wrapper(self, edge: Edge[TLab], /) -> Edge[TLab] | None:
-        return self.step_down(edge)
+    def step_int(self, state: TLab, /) -> Iterable[TLab]: ...
 
     def _step_int_wrapper(self, state: TLab, /) -> Iterable[TLab] | None:
         return self.step_int(state)
@@ -222,8 +216,6 @@ class SymbolicExecutionEngine(ABC):
             while qs:
                 state = qs.popleft()
                 new_states = self.step_int(state)
-                if new_states is None:
-                    continue
                 for new_state in new_states:
                     self._steppable.add(state)
                     qsappend(new_state)
@@ -232,20 +224,19 @@ class SymbolicExecutionEngine(ABC):
             while qe:
                 edge = qe.popleft()
 
-                new_edge = self.step_up(edge)
-                if new_edge:
+                new_parents = self.step_up(edge)
+                for new_parent in new_parents:
                     self._steppable.add(edge)
-                    qsappend(new_edge.parent)
-                    qeappend(new_edge)
-                    self._add_transition(edge.parent, new_edge.parent, _Down(new_edge.j))
-                    continue  # might be removed
+                    qsappend(new_parent)
+                    qeappend(replace(edge, parent=new_parent))
+                    self._add_transition(edge.parent, new_parent, _Down(edge.j))
 
-                new_edge = self.step_down(edge)
-                if new_edge:
+                new_children = self.step_down(edge)
+                for new_child in new_children:
                     self._steppable.add(edge)
-                    qsappend(new_edge.child)
-                    qeappend(new_edge)
-                    self._add_transition(edge.child, new_edge.child, _Up())
+                    qsappend(new_child)
+                    qeappend(replace(edge, child=new_child))
+                    self._add_transition(edge.child, new_child, _Up())
 
             for edge in self._find_new_edges():
                 qsappend(edge.parent)

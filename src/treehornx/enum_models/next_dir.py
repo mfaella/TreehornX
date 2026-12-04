@@ -7,7 +7,6 @@ and `LabEngine.step_ext`, the rewinding ones go back where the pointer was last 
 
 from treehornx import ir
 from treehornx.enum_models.enviroment import Env, global_env
-from treehornx.enum_models.labels import ERR, OOM, Dir, Down, Internal, MutableFrame, RwdSpec
 from treehornx.enum_models.helpers import (
     field_is_nil,
     get_pfield_ptr,
@@ -19,7 +18,7 @@ from treehornx.enum_models.helpers import (
     stop_rewind,
     stop_rewind2,
 )
-from treehornx.enum_models.labels import Lab
+from treehornx.enum_models.labels import ERR, OOM, Dir, Down, Internal, Lab, MutableFrame, RwdSpec
 
 
 def rewind_dir(sigma: Lab, a__: int | None) -> Dir | None:

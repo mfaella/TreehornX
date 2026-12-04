@@ -2,8 +2,8 @@ from pathlib import Path
 
 from typing_extensions import override
 
-from treehornx.analysis.chc.system import CHCSystem
 from treehornx.analysis.chc.solvers.base import ProcessSolver, Status, run_on_file
+from treehornx.analysis.chc.system import CHCSystem
 
 
 class GolemSolver(ProcessSolver):

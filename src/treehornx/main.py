@@ -14,7 +14,9 @@ import typer
 from humanfriendly import format_timespan
 
 from treehornx import ir
-from treehornx.analysis.abstract_interpretation import MustConstantEngine, MustEqualityEngine
+from treehornx.analysis.abstract_interpretation import MustConstantEngine, MustDBMEngine, MustEqualityEngine
+from treehornx.analysis.abstract_interpretation.MustSymAbsEngine import MustSymAbsEngine
+from treehornx.analysis.abstract_interpretation.yices import yices_solver
 from treehornx.analysis.chc.solvers import (
     CHCSolver,
     EldaricaSolver,
@@ -447,11 +449,22 @@ def args_count(tree: SymbolicTree[ConstrTLab]) -> int:
 def preprocess(
     check: str, tree: SymbolicTree[ConstrTLab], flags: FeatureFlags, stats: Stats
 ) -> SymbolicTree[ConstrTLab]:
-    """The phases of `flags`: the equality must analysis (`--eq-prop`), then the constant propagation
-    (`--const-prop`). Level 2 also runs the top-down pass."""
+    """The phases of `flags`: the equality must analysis (`--eq-prop`), the constant propagation (`--const-prop`),
+    the order relations (`--dbm-prop`), then the symbolic abstraction with Yices (`--symabs-prop`). Level 2 also runs
+    the top-down pass."""
+
+    def symabs_phase(t: SymbolicTree[ConstrTLab], top_down: bool) -> SymbolicTree[ConstrTLab]:
+        solver = yices_solver()
+        try:
+            return MustSymAbsEngine(t, top_down, prune=True, solver=solver, log=console.print).outputs()
+        finally:
+            solver.exit()
+
     phases: list[tuple[str, int, Callable[[SymbolicTree[ConstrTLab], bool], SymbolicTree[ConstrTLab]]]] = [
         ("eq", flags.eq_prop, lambda t, top_down: MustEqualityEngine(t, top_down).outputs()),
         ("const", flags.const_prop, lambda t, top_down: MustConstantEngine(t, top_down).outputs()),
+        ("dbm", flags.dbm_prop, lambda t, top_down: MustDBMEngine(t, top_down, prune=True).outputs()),
+        ("symabs", flags.symabs_prop, symabs_phase),
     ]
     for name, level, phase in phases:
         if level == 0:
@@ -691,6 +704,29 @@ def verify_cmd(
             "2 bottom-up then top-down",
         ),
     ] = 0,
+    dbm_prop_level: Annotated[
+        int,
+        typer.Option(
+            "--dbm-prop",
+            min=0,
+            max=2,
+            help="must analysis of the order relations x <= y, x < y between the predicate arguments, after the const "
+            "phase: the relations are asserted in the constraints of each label, the atoms they decide are replaced "
+            "by their value, the labels without a feasible derivation are removed: 0 off, 1 bottom-up, "
+            "2 bottom-up then top-down",
+        ),
+    ] = 0,
+    symabs_prop_level: Annotated[
+        int,
+        typer.Option(
+            "--symabs-prop",
+            min=0,
+            max=2,
+            help="must analysis by symbolic abstraction with Yices 2, after the dbm phase: the values of the Bool "
+            "arguments in every derivation are substituted, and the roots whose error flag is false in every "
+            "derivation are removed: 0 off, 1 bottom-up, 2 bottom-up then top-down",
+        ),
+    ] = 0,
     prune_pairs: Annotated[
         bool,
         typer.Option(
@@ -743,7 +779,14 @@ def verify_cmd(
         print_chc,
         solver,
         timeout,
-        FeatureFlags(split, prune_pairs, eq_prop_level, const_prop_level),
+        FeatureFlags(
+            split=split,
+            prune_pairs=prune_pairs,
+            eq_prop=eq_prop_level,
+            const_prop=const_prop_level,
+            dbm_prop=dbm_prop_level,
+            symabs_prop=symabs_prop_level,
+        ),
         tree_shape,
         POST[post]() if post else None,
     )

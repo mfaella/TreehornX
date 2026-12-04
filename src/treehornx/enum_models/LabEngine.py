@@ -27,37 +27,18 @@ from typing import Iterable
 from typing_extensions import override
 
 from treehornx import ir
-from treehornx.symbolic_tree import Edge, SymbolicTree
-from treehornx.enum_models.SymbolicEngine import SymbolicExecutionEngine
 from treehornx.enum_models.enviroment import Env, global_env
-from treehornx.enum_models.labels import (
-    ERR,
-    OOM,
-    Dir,
-    Down,
-    FieldAssignP,
-    Frame,
-    Here,
-    Internal,
-    MutableFrame,
-    Rewind,
-    RwdSpec,
-    Up,
-    backbone_labels,
-    initial_pairs,
-    is_initial,
-    start_labels,
-)
 from treehornx.enum_models.helpers import (
     are_equal_after_rewind,
     default,
-    lab_down_links,
     field_is_nil,
     frames_with_next,
     frames_with_prev,
     get_pfield_ptr,
     is_pfield_implicit,
     isnil_with,
+    lab_down_links,
+    lab_up_links,
     label_exit,
     points_here,
     rewind2_target,
@@ -65,16 +46,33 @@ from treehornx.enum_models.helpers import (
     rewind_target,
     stop_rewind,
     stop_rewind2,
-    lab_up_links,
     upd_since,
 )
 from treehornx.enum_models.labels import (
+    ERR,
+    OOM,
+    Dir,
+    Down,
     ExitCode,
+    FieldAssignP,
+    Frame,
+    Here,
+    Internal,
     Lab,
+    MutableFrame,
+    Rewind,
+    RwdSpec,
     TLab,
+    Up,
+    backbone_labels,
+    initial_pairs,
+    is_initial,
+    start_labels,
     untainted,
 )
 from treehornx.enum_models.next_dir import predict_next_dir
+from treehornx.enum_models.SymbolicEngine import SymbolicExecutionEngine
+from treehornx.symbolic_tree import Edge, SymbolicTree
 
 
 def _wrap_edge(pair: Edge[Lab]) -> Edge[TLab]:
@@ -110,18 +108,21 @@ class LabEngine(SymbolicExecutionEngine):
             )
         )
 
+    @cached_property
+    def k(self):
+        return self.env.k
 
     @cached_property
-    def k(self): return self.env.k
+    def m(self):
+        return self.env.m
 
     @cached_property
-    def m(self): return self.env.m
+    def n(self):
+        return self.env.n
 
     @cached_property
-    def n(self): return self.env.n
-
-    @cached_property
-    def func(self): return self.env.func
+    def func(self):
+        return self.env.func
 
     @cached_property
     def pointers(self) -> range:
@@ -150,7 +151,6 @@ class LabEngine(SymbolicExecutionEngine):
     def is_continuos(self, label: Lab) -> bool:
         # a label of length 1 holds only the frame before the lace reaches the node: it cannot step
         return len(label) >= 2 and self.label_exit(label) == ExitCode.N
-
 
     def is_end_of_lace(self, label: Lab) -> bool:
         return self.label_exit(label) != ExitCode.N
@@ -183,19 +183,19 @@ class LabEngine(SymbolicExecutionEngine):
         return True
 
     @override
-    def step_int(self, state: TLab) -> Iterable[TLab] | None:
+    def step_int(self, state: TLab) -> Iterable[TLab]:
         labels = self.step_int_lab(state.lab)
-        return None if labels is None else [untainted(label) for label in labels]
+        return () if labels is None else [untainted(label) for label in labels]
 
     @override
-    def step_up(self, pair: Edge[TLab]) -> Edge[TLab] | None:
+    def step_up(self, pair: Edge[TLab]) -> Iterable[TLab]:
         new = self.step_up_lab(_unwrap_edge(pair))
-        return None if new is None else _wrap_edge(new)
+        return () if new is None else (_wrap_edge(new).parent,)
 
     @override
-    def step_down(self, pair: Edge[TLab]) -> Edge[TLab] | None:
+    def step_down(self, pair: Edge[TLab]) -> Iterable[TLab]:
         new = self.step_down_lab(_unwrap_edge(pair))
-        return None if new is None else _wrap_edge(new)
+        return () if new is None else (_wrap_edge(new).child,)
 
     def step_int_lab(self, label: Lab) -> Iterable[Lab] | None:
         """One internal step of label, or a chain of them up to the labels with no internal step left when

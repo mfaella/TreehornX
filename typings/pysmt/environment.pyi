@@ -9,6 +9,7 @@ import pysmt.simplifier
 import pysmt.substituter
 import pysmt.type_checker
 import pysmt.typing
+from pysmt.factory import Factory
 
 """
 The Environment is a key structure in pySMT. It contains multiple
@@ -103,8 +104,7 @@ class Environment:
         ...
 
     @property
-    def factory(self):  # -> Factory:
-        ...
+    def factory(self) -> Factory: ...
     def __enter__(self):  # -> Self:
         """Entering a Context"""
         ...

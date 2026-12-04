@@ -6,14 +6,15 @@ from pathlib import Path
 from typing import Iterable
 
 import pytest
-from typing_extensions import override
 
-from treehornx.analysis.engines import Edge, SymbolicExecutionEngine, SymbolicTree
+from treehornx.enum_models.enviroment import Env
 from treehornx.enum_models.labels import TLab, is_initial
 from treehornx.enum_models.LabEngine import LabEngine
 from treehornx.enum_models.tainting import BoolPlus, TaintPtr
 from treehornx.enum_models.TaintingEngine import TaintingEngine
+from treehornx.main import without_memory_errors
 from treehornx.parser import parse_file
+from treehornx.symbolic_tree import Edge, SymbolicTree
 
 
 C_FILES = Path(__file__).parents[2] / "integration" / "c_files"
@@ -69,66 +70,58 @@ def test_taint_ptr_join_never_downgrades() -> None:
 
 
 @pytest.fixture(scope="module")
-def engine() -> TaintingEngine:
+def env() -> Env:
     function = parse_file(str(C_FILES / "sll_safe_insert_sorted.c"))
-    engine = TaintingEngine(LabEngine(function.node.k, 1, n=N, function=function))
-    engine.whole()
-    return engine
+    return Env(function, len(function.node.pointer_fields), 1, N)
+
+
+@pytest.fixture(scope="module")
+def lab_tree(env: Env) -> SymbolicTree[TLab]:
+    """The final Lab labels without memory errors, the input of the tainting."""
+    return without_memory_errors(LabEngine(env).finals(), env)
+
+
+@pytest.fixture(scope="module")
+def engine(lab_tree: SymbolicTree[TLab], env: Env) -> TaintingEngine:
+    return TaintingEngine.from_lab(lab_tree, env)
+
+
+def steppable(engine: TaintingEngine) -> set[TLab | Edge[TLab]]:
+    """The states and edges on which the engine took a step."""
+    return engine._steppable  # pyright: ignore[reportPrivateUsage]
 
 
 def test_root_is_tainted_plus(engine: TaintingEngine) -> None:
-    assert any(state.taint_node is TopPlus for state in engine._states)
+    assert any(state.taint_node is TopPlus for state in engine.whole().labels)
 
 
 def test_inserted_node_is_tainted(engine: TaintingEngine) -> None:
     def inserted(state: TLab) -> bool:
         return not state.lab[1].active and state.lab.frame.active
 
-    assert any(inserted(state) and state.taint_node for state in engine._states)
+    assert any(inserted(state) and state.taint_node for state in engine.whole().labels)
 
 
 def test_input_successor_is_tainted_top(engine: TaintingEngine) -> None:
     """Rule 2: a structural child of a tainted node never overwritten is tainted ⊤."""
-    assert any(state.lab[1].active and state.taint_node is Top for state in engine._states)
+    assert any(state.lab[1].active and state.taint_node is Top for state in engine.whole().labels)
 
 
 def test_only_tainted_ptr_keys_are_stored(engine: TaintingEngine) -> None:
-    assert all(v for state in engine._states for _, v in state.taint_ptr.items())
+    assert all(v for state in engine.whole().labels for _, v in state.taint_ptr.items())
 
 
 def test_steppable(engine: TaintingEngine) -> None:
     """Some pairs take no step; some labels (the lifted initial labels, at least) take one."""
-    assert any(pair not in engine._steppable for pair in engine._edges)
-    assert any(state in engine._steppable for state in engine._states)
-    assert engine._steppable <= engine._states | engine._edges
+    whole = engine.whole()
+    assert any(pair not in steppable(engine) for pair in whole.edges)
+    assert any(state in steppable(engine) for state in whole.labels)
+    assert steppable(engine) <= whole.labels | whole.edges
 
 
 # ---------------------------------------------------------------------------
 # finals
 # ---------------------------------------------------------------------------
-
-
-class ToyEngine(SymbolicExecutionEngine[str]):
-    """An engine with no steps over a fixed graph: the roots are given, the leaves are the other states with no
-    edges as parent."""
-
-    def __init__(self, edges: set[Edge[str]], roots: set[str], arity: int):
-        parents = {edge.parent for edge in edges}
-        states = {state for edge in edges for state in (edge.parent, edge.child)}
-        leaves = frozenset(state for state in states if state not in roots and state not in parents)
-        super().__init__(SymbolicTree(frozenset(edges), frozenset(roots), arity, leaves))
-
-    @override
-    def step_up(self, edge: Edge[str], /) -> Edge[str] | None:
-        return None
-
-    @override
-    def step_down(self, edge: Edge[str], /) -> Edge[str] | None:
-        return None
-
-    @override
-    def step_int(self, state: str, /) -> Iterable[str] | None:
-        return None
 
 
 def run_finals(
@@ -138,16 +131,18 @@ def run_finals(
     arity: int | None = None,
     roots: frozenset[str] = frozenset({"R"}),
 ) -> tuple[set[str], set[Edge[str]]]:
-    """`finals` on a toy graph rooted in `roots`: the states out of `saturated` and the pairs in
-    `unsaturated_pairs` are steppable. The arity is one more than the largest child index of the edges by
-    default."""
-    pairs = {Edge(a, b, j) for a, b, j in edges}
+    """`finals` (`SymbolicTree.filter_edges` on the saturated edges) on a toy graph rooted in `roots`: the states
+    out of `saturated` and the pairs in `unsaturated_pairs` are steppable, the leaves are the other states with no
+    edges as parent. The arity is one more than the largest child index of the edges by default."""
+    pairs = {Edge[str](a, b, j) for a, b, j in edges}
     states = {s for pair in pairs for s in (pair.parent, pair.child)}
+    parents = {pair.parent for pair in pairs}
     if arity is None:
         arity = 1 + max(j for _, _, j in edges)
-    engine = ToyEngine(pairs, set(roots), arity)
-    engine._steppable |= (states - saturated) | set(unsaturated_pairs)
-    finals = engine.finals()
+    leaves = frozenset(s for s in states if s not in roots and s not in parents)
+    stepped: set[str | Edge[str]] = {*(states - saturated), *unsaturated_pairs}
+    tree = SymbolicTree[str](frozenset(pairs), roots, arity, leaves)
+    finals = tree.filter_edges(lambda e: not stepped & {e, e.parent, e.child})
     return set(finals.labels), set(finals.edges)
 
 
@@ -208,20 +203,19 @@ def test_engine_finals(engine: TaintingEngine) -> None:
     assert any(state.taint_node is TopPlus for state in states)
     assert any(not state.lab[1].active and state.lab.frame.active and state.taint_node for state in states)
     for pair in pairs:
-        assert pair not in engine._steppable
-        assert pair.parent not in engine._steppable and pair.child not in engine._steppable
+        assert pair not in steppable(engine)
+        assert pair.parent not in steppable(engine) and pair.child not in steppable(engine)
         assert pair.parent in states and pair.child in states
 
 
 Tree = tuple[TLab, "list[Tree] | None"]
 
 
-def concrete_trees(engine: TaintingEngine, depth: int) -> Iterable[Tree]:
-    """The trees built from the final Lab pairs kept by the engine (no memory errors), up to depth; nodes with no
-    pairs (never reached by the lace or allocated) are leaves."""
-    labels, lab_pairs = engine.lab_finals()
+def concrete_trees(lab_tree: SymbolicTree[TLab], depth: int) -> Iterable[Tree]:
+    """The trees built from the final Lab pairs without memory errors, up to depth; nodes with no pairs (never
+    reached by the lace or allocated) are leaves."""
     children: defaultdict[TLab, defaultdict[int, list[TLab]]] = defaultdict(lambda: defaultdict(list))
-    for pair in lab_pairs:
+    for pair in lab_tree.edges:
         children[pair.parent][pair.j].append(pair.child)
 
     def trees(label: TLab, d: int) -> Iterable[Tree]:
@@ -230,12 +224,12 @@ def concrete_trees(engine: TaintingEngine, depth: int) -> Iterable[Tree]:
             return
         if d == 0:
             return
-        options = [children[label][j] for j in range(engine.k + engine.m)]
+        options = [children[label][j] for j in range(lab_tree.arity)]
         for combo in product(*options):
             for subtrees in product(*(list(trees(c, d - 1)) for c in combo)):
                 yield label, list(subtrees)
 
-    for root in labels:
+    for root in lab_tree.labels:
         if is_initial(root.lab):
             yield from trees(root, depth)
 
@@ -257,26 +251,23 @@ def saturate(engine: TaintingEngine, tree: Tree) -> tuple[list[TLab], list[tuple
     while changed:
         changed = False
         for i, state in enumerate(nodes):
-            internal = engine.step_int(state)
-            if internal is not None:
-                nodes[i] = next(iter(internal))
+            for new in engine.step_int(state):
+                nodes[i] = new
                 changed = True
         for a, b, j in edges:
-            up = engine.step_up(Edge(nodes[a], nodes[b], j))
-            if up is not None:
-                nodes[a] = up.parent
+            for parent in engine.step_up(Edge(nodes[a], nodes[b], j)):
+                nodes[a] = parent
                 changed = True
-            down = engine.step_down(Edge(nodes[a], nodes[b], j))
-            if down is not None:
-                nodes[b] = down.child
+            for child in engine.step_down(Edge(nodes[a], nodes[b], j)):
+                nodes[b] = child
                 changed = True
     return nodes, edges
 
 
-def test_engine_finals_contain_every_saturated_tree(engine: TaintingEngine) -> None:
+def test_engine_finals_contain_every_saturated_tree(lab_tree: SymbolicTree[TLab], engine: TaintingEngine) -> None:
     finals = engine.finals()
     states, pairs = finals.labels, finals.edges
-    trees = list(concrete_trees(engine, depth=8))
+    trees = list(concrete_trees(lab_tree, depth=8))
     assert trees
     for tree in trees:
         nodes, edges = saturate(engine, tree)

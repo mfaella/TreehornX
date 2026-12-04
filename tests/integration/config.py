@@ -15,8 +15,8 @@ from typing import Callable, Literal, TypeAlias
 
 import pytest
 from _pytest.mark import ParameterSet
-from reset_env import reset_env
 
+from reset_env import reset_env
 from treehornx import ir
 from treehornx.analysis.chc.solvers import CHCSolver, EldaricaSolver, GolemSolver, PortfolioSolver, Status, Z3Solver
 from treehornx.analysis.chc.system import CHCSystem

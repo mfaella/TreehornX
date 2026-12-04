@@ -21,6 +21,7 @@ dependencies = [
     # parsing
     "pycparser",
     "pysmt>=0.10.0",
+    "yices==1.1.5",
 ]
 
 [dependency-groups]

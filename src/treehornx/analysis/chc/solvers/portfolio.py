@@ -3,11 +3,11 @@ from typing import Sequence
 
 from typing_extensions import override
 
-from treehornx.analysis.chc.system import CHCSystem
 from treehornx.analysis.chc.solvers.base import CHCSolver, Outcome, ProcessSolver, Status, run_on_file
 from treehornx.analysis.chc.solvers.eldarica import EldaricaSolver
 from treehornx.analysis.chc.solvers.golem import GolemSolver
 from treehornx.analysis.chc.solvers.z3 import Z3Solver
+from treehornx.analysis.chc.system import CHCSystem
 
 
 class PortfolioSolver(CHCSolver):

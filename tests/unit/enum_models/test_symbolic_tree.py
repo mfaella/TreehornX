@@ -10,14 +10,13 @@ included in every body: it goes into the smallest maximal one, {E}."""
 
 import pytest
 
-from treehornx.analysis.engines import Edge
-from treehornx.analysis.engines.SymbolicTree import SymbolicTree, ordered
+from treehornx.symbolic_tree import Edge, SymbolicTree, ordered
 
 
 EDGES = [("R1", "A"), ("R2", "A"), ("A", "B"), ("R3", "B"), ("R6", "C"), ("C", "B"), ("C", "D"), ("R5", "E")]
-PAIRS = frozenset(Edge(parent, child, 0) for parent, child in EDGES)
+PAIRS = frozenset(Edge[str](parent, child, 0) for parent, child in EDGES)
 ROOTS = frozenset({"R1", "R2", "R3", "R4", "R5", "R6"})
-TREE = SymbolicTree(PAIRS, ROOTS, 1, frozenset({"B", "D", "E"}))
+TREE = SymbolicTree[str](PAIRS, ROOTS, 1, frozenset({"B", "D", "E"}))
 
 
 def roots_of(trees: set[SymbolicTree[str]]) -> set[frozenset[str]]:

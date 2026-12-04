@@ -14,8 +14,8 @@ from treehornx.analysis.abstract_interpretation.EqConstrTLab import EqConstrTLab
 from treehornx.analysis.abstract_interpretation.MustConstantEngine import ConstFacts, MustConstantEngine
 from treehornx.analysis.abstract_interpretation.MustEngine import BOTTOM, Bottom
 from treehornx.analysis.abstract_interpretation.MustEqualityEngine import MustEqualityEngine
-from treehornx.analysis.constraints.symbols import Parent, Slot, variable, with_role
 from treehornx.analysis.commons.ConstrTLab import ConstrTLab
+from treehornx.analysis.constraints.symbols import Parent, Slot, variable, with_role
 from treehornx.symbolic_tree import Edge, SymbolicTree
 from treehornx.utils import union_find as uf
 from treehornx.utils.union_find import UnionFind

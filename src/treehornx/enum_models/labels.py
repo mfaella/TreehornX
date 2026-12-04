@@ -22,14 +22,15 @@ import weakref
 from dataclasses import dataclass, field
 from enum import Enum
 from itertools import count, islice, product
-from typing import TYPE_CHECKING, Callable, Iterable, Protocol, overload
+from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Protocol, overload
 
 from typing_extensions import override
 
-from treehornx.symbolic_tree import Edge
 from treehornx.enum_models.enviroment import Env, global_env
 from treehornx.enum_models.tainting import BoolPlus, TaintPtr
 from treehornx.intern import intern
+from treehornx.symbolic_tree import Edge
+
 
 @dataclass(slots=True, frozen=True)
 class Up:
@@ -188,7 +189,6 @@ class MutableFrame:
         )
 
 
-
 class ExitCode(Enum):
     N = 0  # None
     C = 1  # Clean
@@ -216,7 +216,7 @@ class Lab:
         object.__setattr__(self, "_hash", hash((self.frame, prefix_hash)))
         object.__setattr__(self, "_length", 1 + (len(self.prefix) if self.prefix is not None else 0))
 
-    def __iter__(self) -> Iterable[Frame]:
+    def __iter__(self) -> Iterator[Frame]:
         return iter(self[1 : len(self)])
 
     def __reversed__(self) -> Iterable[Frame]:
@@ -371,9 +371,7 @@ def backbone_labels(e: Env = global_env()) -> Iterable[TLab]:
     yield untainted(Lab.make(frame=_first_frame(num_ptrs, False, (False,) * k + (True,) * m)))
 
 
-def start_labels(
-    predict_next: Callable[[Lab, MutableFrame], Dir | None], e: Env = global_env()
-) -> Iterable[TLab]:
+def start_labels(predict_next: Callable[[Lab, MutableFrame], Dir | None], e: Env = global_env()) -> Iterable[TLab]:
     """Labels of the root holding the first frame of the lace (CHC II, predicate start).
 
     The first frame copies active and active_child from the second one (Section 3.1), the
@@ -437,9 +435,7 @@ def consistent_first_frames(tau: Lab, j: int, sigma: Lab, k: int) -> bool:
     )
 
 
-def initial_pairs(
-    starts: Iterable[TLab], backbones: Iterable[TLab], e: Env = global_env()
-) -> Iterable[Edge[TLab]]:
+def initial_pairs(starts: Iterable[TLab], backbones: Iterable[TLab], e: Env = global_env()) -> Iterable[Edge[TLab]]:
     """Pairs (σ, τ, j) where τ is the label of the j-th child of σ before the lace reaches it.
 
     With a single frame in τ, consistent_child reduces to consistent_first_frames.

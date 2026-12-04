@@ -7,11 +7,24 @@ itself as directions only: the frames they link are found by `linked_frames`.
 
 from typing import Callable, Iterable, Iterator
 
-
-from treehornx.enum_models.enviroment import Env, global_env
-from treehornx.enum_models.labels import ERR, NOP, OOM, Dir, Down, ExitCode, FieldAssignP, Frame, Here, MutableFrame, Rewind, TLab, Up
-from treehornx.enum_models.labels import Lab
 from treehornx import ir
+from treehornx.enum_models.enviroment import Env, global_env
+from treehornx.enum_models.labels import (
+    ERR,
+    NOP,
+    OOM,
+    Dir,
+    Down,
+    ExitCode,
+    FieldAssignP,
+    Frame,
+    Here,
+    Lab,
+    MutableFrame,
+    Rewind,
+    TLab,
+    Up,
+)
 from treehornx.enum_models.tainting import BoolPlus, TaintPtrCoord
 
 
@@ -253,9 +266,11 @@ def label_exit(label: Lab, e: Env = global_env()) -> ExitCode:
         case _:
             return ExitCode.N
 
+
 # ---------------------------------------------------------------------------
 # tainting (POPL27, Fig. 8 and Appendix C)
 # ---------------------------------------------------------------------------
+
 
 def end_of_lace(label: Lab, e: Env = global_env()) -> bool:
     return label_exit(label, e) != ExitCode.N
@@ -278,7 +293,10 @@ def trail_origin(sigma: Lab, i2: int, p: int) -> tuple[int, Dir] | None:
 def trail_up(parent: TLab, child: TLab, j: int) -> Iterator[tuple[TaintPtrCoord, TaintPtrCoord, BoolPlus]]:
     """The trails of the j-th child continuing on the parent: the key in the child, the key they reach in the
     parent and their value."""
-    sigma, tau, = parent.lab, child.lab
+    (
+        sigma,
+        tau,
+    ) = parent.lab, child.lab
     for (p, c), v in child.taint_ptr.items():
         origin = trail_origin(tau, c, p)
         if origin is None or origin[1] != Up():

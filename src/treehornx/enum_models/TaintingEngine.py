@@ -25,7 +25,6 @@ from typing import Iterable, Iterator
 
 from typing_extensions import override
 
-from treehornx.enum_models.SymbolicEngine import SymbolicExecutionEngine
 from treehornx.enum_models.enviroment import Env, global_env
 from treehornx.enum_models.helpers import (
     end_of_lace,
@@ -36,7 +35,8 @@ from treehornx.enum_models.helpers import (
     trail_up,
 )
 from treehornx.enum_models.labels import TLab
-from treehornx.enum_models.tainting import BoolPlus, TaintPtrCoord, TaintPtr
+from treehornx.enum_models.SymbolicEngine import SymbolicExecutionEngine
+from treehornx.enum_models.tainting import BoolPlus, TaintPtr, TaintPtrCoord
 from treehornx.symbolic_tree import Edge, SymbolicTree
 
 
@@ -52,7 +52,7 @@ def initial_taints(label: TLab, env: Env = global_env()) -> TLab:
 
 @dataclass(init=False)
 class TaintingEngine(SymbolicExecutionEngine):
-    env: Env = global_env() # noqa: RUF009
+    env: Env = global_env()  # noqa: RUF009
 
     @cached_property
     def child_fields(self) -> tuple[int, ...]:
@@ -78,7 +78,7 @@ class TaintingEngine(SymbolicExecutionEngine):
     # -----------------------------------------------------------------------
 
     @override
-    def step_int(self, label: TLab) -> Iterable[TLab] | None:
+    def step_int(self, label: TLab) -> Iterable[TLab]:
         """T5 and T3 up to their local fixpoint."""
         sigma = label.lab
         taint_node, taint_ptr = label.taint_node, label.taint_ptr
@@ -98,7 +98,7 @@ class TaintingEngine(SymbolicExecutionEngine):
             taint_node, taint_ptr = new_node, new_ptr
         new_label = TLab.make(taint_node=taint_node, taint_ptr=taint_ptr, lab=sigma)
         if new_label == label:
-            return None
+            return ()
         return [new_label]
 
     def jumps_up(self, pair: Edge[TLab]) -> Iterator[tuple[TaintPtrCoord, BoolPlus]]:
@@ -117,20 +117,19 @@ class TaintingEngine(SymbolicExecutionEngine):
         return pair.j in self.child_fields and is_pfield_implicit(pair.parent.lab, len(pair.parent.lab), pair.j)
 
     @override
-    def step_up(self, pair: Edge[TLab]) -> Edge[TLab] | None:
+    def step_up(self, pair: Edge[TLab]) -> Iterable[TLab]:
         """T4 from the j-th child to the parent, for every trail of the child."""
         parent = pair.parent
         taint_ptr = parent.taint_ptr
         for key, v in self.jumps_up(pair):
             taint_ptr = taint_ptr.join(key, v)
         if taint_ptr == parent.taint_ptr:
-            return None
-        return replace(
-            pair, parent=TLab.make(taint_node=parent.taint_node, taint_ptr=taint_ptr, lab=parent.lab)
-        )
+            return ()
+        new_parent = TLab.make(taint_node=parent.taint_node, taint_ptr=taint_ptr, lab=parent.lab)
+        return (new_parent,)
 
     @override
-    def step_down(self, pair: Edge[TLab]) -> Edge[TLab] | None:
+    def step_down(self, pair: Edge[TLab]) -> Iterable[TLab]:
         """T2 and T4 from the parent to its j-th child, for every trail of the parent."""
         parent, child = pair.parent, pair.child
         taint_node, taint_ptr = child.taint_node, child.taint_ptr
@@ -142,5 +141,5 @@ class TaintingEngine(SymbolicExecutionEngine):
             taint_ptr = taint_ptr.join(key, v)
         new_child = TLab.make(taint_node=taint_node, taint_ptr=taint_ptr, lab=child.lab)
         if new_child == child:
-            return None
-        return replace(pair, child=new_child)
+            return ()
+        return (new_child,)

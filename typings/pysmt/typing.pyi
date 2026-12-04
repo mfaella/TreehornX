@@ -29,7 +29,7 @@ class PySMTType:
 
     """
     def __init__(self, decl=..., basename=..., args=...) -> None: ...
-    def is_bool_type(self):  # -> Literal[False]:
+    def is_bool_type(self) -> bool:  # -> Literal[False]:
         ...
     def is_real_type(self):  # -> Literal[False]:
         ...
@@ -55,7 +55,7 @@ class PySMTType:
 
 class _BoolType(PySMTType):
     def __init__(self) -> None: ...
-    def is_bool_type(self):  # -> Literal[True]:
+    def is_bool_type(self) -> bool:  # -> Literal[True]:
         ...
 
 class _IntType(PySMTType):

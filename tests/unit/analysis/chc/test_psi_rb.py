@@ -10,7 +10,7 @@ from pysmt import shortcuts as ps
 from pysmt.fnode import FNode
 from pysmt.typing import BOOL, INT
 
-from treehornx.analysis.constraints.sdta.psi import not_psi_rb_struct, psi_rb, rb_struct_error_psiF, root_is_black
+from treehornx.analysis.constraints.sdta.psi import not_psi_rb_struct, psi_rb, rb_struct_error_psiF, root_is_black_psiF
 from treehornx.analysis.constraints.sdta.SDTAContext import (
     SDTAContext,
     not_rb_black_height_ctx,
@@ -97,7 +97,7 @@ def test_psi_rb_matches_reference(tree: Tree, colours: tuple[bool, ...]) -> None
     constraints, root = run_psi(tree, red, key, itertools.count())
     assert root is not None
     expected = black_height(tree, red) is not None and not red[id(tree)]
-    assert is_sat(ps.And(*constraints, root_is_black(root))) == expected
+    assert is_sat(ps.And(*constraints, root_is_black_psiF(root))) == expected
 
 
 def run_not_psi_struct(

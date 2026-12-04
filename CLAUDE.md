@@ -147,7 +147,9 @@ uv run python scripts/benchmarks.py [--only SUBSTR] [--timeout S] [--out FILE.cs
    return `BOTTOM`), `join` (⊔) the facts common to the alternatives of a slot, `up(e, f)`/`down(e, f)` the facts
    that the child/parent of the edge `e` (with facts `f`) and the edge give on the symbols of the other node;
    `equal` compares two facts (the worklist uses it, override it when F has no value equality); `label_facts(lab)` the
-   facts of a label on its arguments. Every value is on one state, so the engine knows no role. Both analyses extend
+   facts of a label on its arguments. `up` and `down` are cached by (edge, `fact_key(f)`) (default `f`; the
+   equality engine keys a `UnionFind` by its partition, the domain engine by the values of its domains); `cache_hits`
+   counts the reuses. Every value is on one state, so the engine knows no role. Both analyses extend
    `MustEngine` directly and work on numbers, not symbols: `numbering(symbols)` (`MustEqualityEngine.py`) gives the
    i-th symbol the number `i` and the other symbols of the constraints (the quantified ones) new numbers after them.
    `label_facts` numbers `lab.args()` and keeps `0 … k-1`; `edge_facts(e)` numbers the parent's arguments (role
@@ -160,8 +162,50 @@ uv run python scripts/benchmarks.py [--only SUBSTR] [--timeout S] [--out FILE.cs
    through the parent). Both passes are least fixpoints from `BOTTOM`; `result(label)` is the top-down
    result, else the bottom-up one, else the facts of the label (`outputs()` reads it). `EqConstrTLab` and `ConstConstrTLab` substitute the
    symbols of their `mapping` (by a symbol or a constant) in the constraints of `label` and in `rename`.
-   `pipeline.py::preprocess(tree, flags)` applies eq then const (`--eq-prop`, `--const-prop`); the CLI order is
-   lift (builder with `pre` for `--pre`, `not_post` for `--post`) → pre → eq → const, then `--split`, then the runner.
+   - `domain_phase` (`--domain-prop L`, `--domain-solver NAME`) → `RefinedConstrTLab(label, refinements)`:
+     `MustDomainEngine`, whose fact is a tuple of domains (`abstract_interpretation/domains.py`: `AbstractIntDomain`,
+     a set of at most 3 values, then an interval whose bounds move at most 3 times before they are dropped;
+     `AbstractBoolDomain`), one per argument position. The domains come from a pysmt `Solver`
+     (`smt_domains.py::enumerate_domains`): a first model, then a greedy phase (block `not(Or(domain(x)))`, every
+     symbol outside its domain) and a precise phase (block `not(And(domain(x)))`), each until unsat. `label_facts`,
+     `up`/`down` (constraints of the other node, consistency and the known domains) and `meet` (per position, one
+     symbol) enumerate; `join` joins with widening. A recomputed result is joined with the old one, so the worklist
+     terminates. `RefinedConstrTLab` keeps the arguments and adds the domains that are not top to `constraints`.
+     The CLI runs this phase bottom-up only (`--domain-prop 1`): the top-down pass doubles the solver queries.
+     It runs with `MustEngine.prune`: `outputs()` keeps only `feasible()`, so the states with a `BOTTOM` result
+     (unsat constraints in every derivation), the edges whose `up` is `BOTTOM` and what no longer composes a finite
+     tree from a root leave the system (eq and const do not prune).
+     `--domain-diff` (`MustDomainEngine.differences`) adds the differences `x - y` of the pairs of Int arguments that
+     occur in one atom of the label's constraints (`differences.py::difference_pairs`, quantified symbols stand for
+     the argument they equal; plain `s = t` atoms skipped) to the terms of the label (`MustDomainEngine.terms`): the
+     facts are one domain per term, and `RefinedConstrTLab` adds e.g. `0 <= x - y <= 1`.
+     `smt_solvers.py::make_smt_solver` gives the solver (`SmtSolver` protocol): `yices` (default) is the native Yices
+     API (`yices_solver.py::YicesSolver`, SRI's `yices` 1.1.5 ctypes bindings, pysmt terms translated to Yices terms),
+     loaded from `YICES_LIB` or `scripts/solvers/linux/x86-64/lib/libyices.so.2.6.4` (git-ignored; the 2.7.0 release
+     needs libcudd); else a pysmt solver by name, else an SMT-LIB2 binary through `LineSmtLibSolver`.
+   - `offset_phase` (`--offset-prop L`, after const) → `OffsetConstrTLab(label, offsets)`: `MustOffsetEngine`,
+     whose fact is a set of triples `(i, r, c)`: `x_i = x_r + c` (Int) or `x_r xor c` (Bool), `r` the smallest
+     position of the class or `ZERO_POS` for a constant. The facts of one alternative come from a cube of `dbm.dnf`,
+     which evaluates the `ite`/`+` of the constraints (so the black heights of a base case are constants);
+     `join_two` keeps a relation when every alternative has the same difference (`x=0, y=0` and `x=1, y=1` give
+     `x = y`; `x=0, y=1` and `x=2, y=3` give `y = x + 1`). `up`/`down` combine each alternative of the label with the
+     other node's facts and the consistency constraints. `OffsetConstrTLab` removes the related arguments and
+     substitutes `root + c`; it runs with `prune`.
+   - `dbm_phase` (`--dbm-prop L`, before the domain phase) → `RefinedConstrTLab`: `MustDBMEngine`, whose fact is a
+     set of at most `width` (8) abstract cubes on the argument positions (`dbm.py::AbsCube`: bounds `x_i - x_j <= c`
+     clamped to `[-bound, bound]`, position `ZERO_POS` for 0, and Bool values). `dbm.py::dnf` gives the cubes of
+     formulas: Int classes `x = rep + offset` (weighted union-find, `ZERO` for the constants), a closed sparse DBM
+     between the representatives, Bool classes with parity; Int `ite` and `!=` give case splits, a non-difference
+     atom is split on a node with at most 3 values, else dropped. `label_facts` is the DNF of the constraints,
+     `up`/`down` the DNF of the consistency constraints with one cube of each side; `cap` joins the cubes with the
+     same Bool values, then all. It runs with `prune`; `apply` adds the disjunction of the cubes (`to_formula`).
+   - `--error-check` (`error_check.py::check_errors`, after the phases): a label may raise the error when its
+     constraints and its error are satisfiable (solver of `--domain-solver`), an edge likewise; the roots that cannot
+     reach a raising label or edge are removed (their query cannot fire).
+   `main.py::preprocess(tree, flags)` applies eq, const, offset, dbm, then domain (`--eq-prop`, `--const-prop`,
+   `--offset-prop`, `--dbm-prop`, `--domain-prop`), then the error check; the CLI order is lift (builder with `pre`
+   for `--pre`, `not_post` for
+   `--post`) → pre → eq → const → offset → dbm → domain → error check, then `--split`, then the runner.
 5. **Bottom-up run (the whole system)** — `analysis/chc/pre/runner.py::BotUpAutomataRunner` (over `ConstrTLab`)
    attaches a predicate `<name><id>` to every label; **its arguments are exactly `label.args(role)` plus the error
    flag `e`**, and nothing rewrites the clauses afterwards (no clause cleaning). Clauses carry `label.constraints`
@@ -226,7 +270,7 @@ uv run python scripts/benchmarks.py [--only SUBSTR] [--timeout S] [--out FILE.cs
 `SymbolicTree.split` before building each system: 1 one system per maximal body, 2 per body, 3 per root; solved one
 by one, sat iff all sat, `--smt2` writes `<function>_<check>_split<L>/` with an `index.csv`), `prune_pairs`
 (`--prune-pairs`, yices2 on the Lab pairs, `Lab/prune.py`), `eq_prop` (`--eq-prop L`) and `const_prop`
-(`--const-prop L`), the phases of step 4. There is no clause cleaning (`--clean-clause` was removed).
+(`--const-prop L`), `domain_prop` (`--domain-prop 0|1`), `domain_solver` and `domain_diff`, the phases of step 4. There is no clause cleaning (`--clean-clause` was removed).
 
 Conventions: positions inside a label are **1-based** like the paper (`sigma[1]` is the first frame,
 `sigma[len(sigma)]` the top one); `σ`/`τ` naming follows the paper (σ sends the lace, τ receives the new frame). Child
