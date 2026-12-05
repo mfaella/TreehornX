@@ -34,19 +34,23 @@ from treehornx.enum_models.helpers import (
     trail_down,
     trail_up,
 )
-from treehornx.enum_models.labels import TLab
+from treehornx.enum_models.labels import Lab, TLab
 from treehornx.enum_models.SymbolicEngine import SymbolicExecutionEngine
 from treehornx.enum_models.tainting import BoolPlus, TaintPtr, TaintPtrCoord
 from treehornx.symbolic_tree import Edge, SymbolicTree
 
 
+def root_seeded(lab: Lab, env: Env) -> bool:
+    """T1 starts the trail of p̂ on `lab`: the lace ends in it and p̂ is not nil there."""
+    return end_of_lace(lab, env) and not lab.frame.isnil[env.func.ROOT]
+
+
 def initial_taints(label: TLab, env: Env = global_env()) -> TLab:
-    """T0, and T1 when the lace ends in the label and p̂ is not nil there."""
+    """T0, and T1 when the lace ends in the label and p̂ is not nil there (`root_seeded`)."""
     lab = label.lab
-    root = env.func.ROOT
     taint_ptr = TaintPtr()
-    if end_of_lace(lab, env) and not lab.frame.isnil[root]:
-        taint_ptr = taint_ptr.set((root, len(lab)), BoolPlus.TopPlus)
+    if root_seeded(lab, env):
+        taint_ptr = taint_ptr.set((env.func.ROOT, len(lab)), BoolPlus.TopPlus)
     return env.make_tlabel(taint_node=BoolPlus.Bottom, taint_ptr=taint_ptr, lab=lab)
 
 

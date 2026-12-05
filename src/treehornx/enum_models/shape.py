@@ -21,10 +21,9 @@ from collections import Counter
 from enum import Enum
 
 from treehornx.enum_models.helpers import field_trails, last_upd, points_here
-from treehornx.enum_models.initial import untainted
 from treehornx.enum_models.labels import TLab
 from treehornx.enum_models.tainting import TaintPtrCoord
-from treehornx.enum_models.TaintingEngine import TaintingEngine
+from treehornx.enum_models.TaintingEngine import TaintingEngine, root_seeded
 from treehornx.symbolic_tree import Edge
 
 
@@ -62,7 +61,7 @@ def label_errors(engine: TaintingEngine, label: TLab) -> list[ShapeError]:
         errors.append(ShapeError.TRAILS_MERGE)
     label_seeds = seeds(engine, label)
     root_seed = (engine.root, len(sigma))
-    if engine.initial(untainted(sigma, engine.env)).taint_ptr[root_seed] and root_seed in label_seeds:
+    if root_seeded(sigma, engine.env) and root_seed in label_seeds:
         errors.append(ShapeError.ROOT_SEED_ON_FIELD_SEED)
     if any(points_here(sigma, i, p) for p, i in label_seeds):
         errors.append(ShapeError.SELF_LOOP)
