@@ -48,6 +48,7 @@ from treehornx.enum_models.helpers import (
     stop_rewind2,
     upd_since,
 )
+from treehornx.enum_models.initial import backbone_labels, initial_pairs, start_labels, untainted
 from treehornx.enum_models.labels import (
     ERR,
     OOM,
@@ -64,19 +65,11 @@ from treehornx.enum_models.labels import (
     RwdSpec,
     TLab,
     Up,
-    backbone_labels,
-    initial_pairs,
     is_initial,
-    start_labels,
-    untainted,
 )
 from treehornx.enum_models.next_dir import predict_next_dir
 from treehornx.enum_models.SymbolicEngine import SymbolicExecutionEngine
 from treehornx.symbolic_tree import Edge, SymbolicTree
-
-
-def _wrap_edge(pair: Edge[Lab]) -> Edge[TLab]:
-    return Edge(untainted(pair.parent), untainted(pair.child), pair.j)
 
 
 def _unwrap_edge(pair: Edge[TLab]) -> Edge[Lab]:
@@ -143,7 +136,7 @@ class LabEngine(SymbolicExecutionEngine):
         """Appends f to label, after setting its prev link and predicting its next one."""
         f.prev = prev
         f.next = self.predict_next_dir(label, f)
-        return Lab.make(frame=f.to_frozen(), prefix=label)
+        return self.env.make_label(frame=f.to_frozen(), prefix=label)
 
     def label_exit(self, label: Lab) -> ExitCode:
         return label_exit(label, self.env)
@@ -185,17 +178,17 @@ class LabEngine(SymbolicExecutionEngine):
     @override
     def step_int(self, state: TLab) -> Iterable[TLab]:
         labels = self.step_int_lab(state.lab)
-        return () if labels is None else [untainted(label) for label in labels]
+        return () if labels is None else [untainted(label, self.env) for label in labels]
 
     @override
     def step_up(self, pair: Edge[TLab]) -> Iterable[TLab]:
         new = self.step_up_lab(_unwrap_edge(pair))
-        return () if new is None else (_wrap_edge(new).parent,)
+        return () if new is None else (untainted(new.parent, self.env),)
 
     @override
     def step_down(self, pair: Edge[TLab]) -> Iterable[TLab]:
         new = self.step_down_lab(_unwrap_edge(pair))
-        return () if new is None else (_wrap_edge(new).child,)
+        return () if new is None else (untainted(new.child, self.env),)
 
     def step_int_lab(self, label: Lab) -> Iterable[Lab] | None:
         """One internal step of label, or a chain of them up to the labels with no internal step left when

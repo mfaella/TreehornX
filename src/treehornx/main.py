@@ -14,9 +14,7 @@ import typer
 from humanfriendly import format_timespan
 
 from treehornx import ir
-from treehornx.analysis.abstract_interpretation import MustConstantEngine, MustDBMEngine, MustEqualityEngine
-from treehornx.analysis.abstract_interpretation.MustSymAbsEngine import MustSymAbsEngine
-from treehornx.analysis.abstract_interpretation.yices import yices_solver
+from treehornx.analysis.abstract_interpretation import MustConstantEngine, MustEqualityEngine
 from treehornx.analysis.chc.solvers import (
     CHCSolver,
     EldaricaSolver,
@@ -449,22 +447,11 @@ def args_count(tree: SymbolicTree[ConstrTLab]) -> int:
 def preprocess(
     check: str, tree: SymbolicTree[ConstrTLab], flags: FeatureFlags, stats: Stats
 ) -> SymbolicTree[ConstrTLab]:
-    """The phases of `flags`: the equality must analysis (`--eq-prop`), the constant propagation (`--const-prop`),
-    the order relations (`--dbm-prop`), then the symbolic abstraction with Yices (`--symabs-prop`). Level 2 also runs
-    the top-down pass."""
-
-    def symabs_phase(t: SymbolicTree[ConstrTLab], top_down: bool) -> SymbolicTree[ConstrTLab]:
-        solver = yices_solver()
-        try:
-            return MustSymAbsEngine(t, top_down, prune=True, solver=solver, log=console.print).outputs()
-        finally:
-            solver.exit()
-
+    """The phases of `flags`: the equality must analysis (`--eq-prop`), then the constant propagation
+    (`--const-prop`). Level 2 also runs the top-down pass."""
     phases: list[tuple[str, int, Callable[[SymbolicTree[ConstrTLab], bool], SymbolicTree[ConstrTLab]]]] = [
         ("eq", flags.eq_prop, lambda t, top_down: MustEqualityEngine(t, top_down).outputs()),
         ("const", flags.const_prop, lambda t, top_down: MustConstantEngine(t, top_down).outputs()),
-        ("dbm", flags.dbm_prop, lambda t, top_down: MustDBMEngine(t, top_down, prune=True).outputs()),
-        ("symabs", flags.symabs_prop, symabs_phase),
     ]
     for name, level, phase in phases:
         if level == 0:
@@ -517,6 +504,22 @@ def write_index(folder: Path, rows: list[list[object]], check: str) -> None:
     console.print(f"Index of the CHC systems for {check} written: {folder / 'index.csv'}.")
 
 
+def build_system(
+    part: SymbolicTree[ConstrTLab], name: str, flags: FeatureFlags, stats: Stats, check: str
+) -> tuple[CHCSystem, tuple[int, int, int]]:
+    """The CHC system of `part` and its counts (`system_counts`)."""
+    system, elapsed = progress(
+        f"Creating the CHC system {name}", lambda: CHCSystem.from_tree(part, flags.late_constraints)
+    )
+    stats.system_creation_elapsed_time[check] += elapsed
+    counts = system_counts(system)
+    console.print(
+        f"CHC system {name} created in {format_timespan(elapsed)}: {counts[0]} predicates, {counts[1]} clauses."
+    )
+    stats.add_counts(check, *counts)
+    return system, counts
+
+
 def solve_system(
     solver: CHCSolver, system: CHCSystem, deadline: float | None, check: str, name: str, stats: Stats
 ) -> Status | None:
@@ -567,13 +570,7 @@ def run_check(
     rows: list[list[object]] = []
     for g, part in enumerate(parts):
         name = check if len(parts) == 1 and flags.split == NO_SPLIT else f"{check} {g + 1}/{len(parts)}"
-        system, elapsed = progress(f"Creating the CHC system {name}", lambda: CHCSystem.from_tree(part))
-        stats.system_creation_elapsed_time[check] += elapsed
-        counts = system_counts(system)
-        stats.add_counts(check, *counts)
-        console.print(
-            f"CHC system {name} created in {format_timespan(elapsed)}: {counts[0]} predicates, {counts[1]} clauses."
-        )
+        system, counts = build_system(part, name, flags, stats, check)
 
         if smt2 or print_chc:
             path = None
@@ -704,29 +701,13 @@ def verify_cmd(
             "2 bottom-up then top-down",
         ),
     ] = 0,
-    dbm_prop_level: Annotated[
-        int,
+    late_constraints: Annotated[
+        bool,
         typer.Option(
-            "--dbm-prop",
-            min=0,
-            max=2,
-            help="must analysis of the order relations x <= y, x < y between the predicate arguments, after the const "
-            "phase: the relations are asserted in the constraints of each label, the atoms they decide are replaced "
-            "by their value, the labels without a feasible derivation are removed: 0 off, 1 bottom-up, "
-            "2 bottom-up then top-down",
+            "--late-constraints",
+            help="put the constraints of a node with children in the clauses that collect its last child",
         ),
-    ] = 0,
-    symabs_prop_level: Annotated[
-        int,
-        typer.Option(
-            "--symabs-prop",
-            min=0,
-            max=2,
-            help="must analysis by symbolic abstraction with Yices 2, after the dbm phase: the values of the Bool "
-            "arguments in every derivation are substituted, and the roots whose error flag is false in every "
-            "derivation are removed: 0 off, 1 bottom-up, 2 bottom-up then top-down",
-        ),
-    ] = 0,
+    ] = False,
     prune_pairs: Annotated[
         bool,
         typer.Option(
@@ -784,8 +765,7 @@ def verify_cmd(
             prune_pairs=prune_pairs,
             eq_prop=eq_prop_level,
             const_prop=const_prop_level,
-            dbm_prop=dbm_prop_level,
-            symabs_prop=symabs_prop_level,
+            late_constraints=late_constraints,
         ),
         tree_shape,
         POST[post]() if post else None,

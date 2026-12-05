@@ -47,7 +47,7 @@ def initial_taints(label: TLab, env: Env = global_env()) -> TLab:
     taint_ptr = TaintPtr()
     if end_of_lace(lab, env) and not lab.frame.isnil[root]:
         taint_ptr = taint_ptr.set((root, len(lab)), BoolPlus.TopPlus)
-    return TLab.make(taint_node=BoolPlus.Bottom, taint_ptr=taint_ptr, lab=lab)
+    return env.make_tlabel(taint_node=BoolPlus.Bottom, taint_ptr=taint_ptr, lab=lab)
 
 
 @dataclass(init=False)
@@ -96,7 +96,7 @@ class TaintingEngine(SymbolicExecutionEngine):
             if new_node == taint_node and new_ptr == taint_ptr:
                 break
             taint_node, taint_ptr = new_node, new_ptr
-        new_label = TLab.make(taint_node=taint_node, taint_ptr=taint_ptr, lab=sigma)
+        new_label = self.env.make_tlabel(taint_node=taint_node, taint_ptr=taint_ptr, lab=sigma)
         if new_label == label:
             return ()
         return [new_label]
@@ -125,7 +125,7 @@ class TaintingEngine(SymbolicExecutionEngine):
             taint_ptr = taint_ptr.join(key, v)
         if taint_ptr == parent.taint_ptr:
             return ()
-        new_parent = TLab.make(taint_node=parent.taint_node, taint_ptr=taint_ptr, lab=parent.lab)
+        new_parent = self.env.make_tlabel(taint_node=parent.taint_node, taint_ptr=taint_ptr, lab=parent.lab)
         return (new_parent,)
 
     @override
@@ -139,7 +139,7 @@ class TaintingEngine(SymbolicExecutionEngine):
         # T4: pointer tainting propagation
         for key, v in self.jumps_down(pair):
             taint_ptr = taint_ptr.join(key, v)
-        new_child = TLab.make(taint_node=taint_node, taint_ptr=taint_ptr, lab=child.lab)
+        new_child = self.env.make_tlabel(taint_node=taint_node, taint_ptr=taint_ptr, lab=child.lab)
         if new_child == child:
             return ()
         return (new_child,)

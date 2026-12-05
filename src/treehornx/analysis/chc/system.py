@@ -14,7 +14,6 @@ from pysmt.typing import PySMTType
 
 from treehornx.analysis.commons.ConstrTLab import ConstrTLab
 from treehornx.analysis.constraints.symbols import Parent, Slot, error
-from treehornx.enum_models.labels import get_tlab_id
 from treehornx.symbolic_tree import Edge, SymbolicTree
 
 
@@ -109,7 +108,7 @@ class CHCSystem:
         return "\n".join(lines) + "\n"
 
     @staticmethod
-    def from_tree(tree: SymbolicTree[ConstrTLab]) -> "CHCSystem":
+    def from_tree(tree: SymbolicTree[ConstrTLab], late: bool = False) -> "CHCSystem":
         """The CHC system of `tree`. Every label L has the predicates `THX<id>_<n>` (n = 0 .. arity, id =
         `predicate_id(L)`): the arguments of L and the error flag after its first n children are collected
         (`ConstrTLab.apply`).
@@ -120,9 +119,15 @@ class CHCSystem:
           error(P, C, j)) → THX<P>_<j+1>`;
         * query, root R: `THX<R>_<a> ∧ e<a> → false`.
 
-        sat = no error is reachable."""
+        sat = no error is reachable.
+
+        With `late` (`--late-constraints`), the constraints of a label with children are in the clauses that collect
+        its last child, not in its base clause: the base clause is `¬e0 → THX<L>_0`, and the edge clauses of the last
+        slot add `constraints(L)`, `e<a+1> = error(L)` and give the head the flag `e<a+2> = (or e<a> e<a+1>)`. The
+        system has the same least model on the last predicates, but when the constraints are read every child is
+        known (the facts of `h = max(a, b) + 1` need both a and b)."""
         arity = tree.arity
-        labels = sorted(tree.labels, key=lambda label: get_tlab_id(label.tlab))
+        labels = sorted(tree.labels, key=lambda label: label.builder.env.get_tlab_id(label.tlab))
         ids: dict[ConstrTLab, int] = {label: predicate_id(label) for label in labels}
 
         children: defaultdict[ConstrTLab, defaultdict[int, list[ConstrTLab]]] = defaultdict(
@@ -142,12 +147,24 @@ class CHCSystem:
                 *ConstrTLab.consistency_constraints(parent, child, j),
                 *ConstrTLab.edge_error_constraints(parent, child, j),
             ]
-            return clause(apply(parent, j + 1, Parent()), body)
+            head = apply(parent, j + 1, Parent())
+            if late and j == arity - 1:
+                flag = error(arity + 2, Parent())
+                body += [
+                    *parent.constraints(Parent()),
+                    *parent.error_constraints(arity + 1, Parent()),
+                    ps.Iff(flag, ps.Or(error(arity, Parent()), error(arity + 1, Parent()))),
+                ]
+                head = ps.Function(head.function_name(), [*head.args()[:-1], flag])
+            return clause(head, body)
 
         clauses: list[FNode] = []
         for label in labels:
             start = arity if label in tree.leaves else 0
-            body = [*label.constraints(), *label.error_constraints(start)]
+            if late and start == 0:
+                body = [ps.Not(error(0))]
+            else:
+                body = [*label.constraints(), *label.error_constraints(start)]
             clauses.append(clause(apply(label, start), body))
             by_slot = children.get(label)
             if by_slot is None:

@@ -7,29 +7,23 @@
   (`untainted`); only `TaintingEngine` (tree-shape and postcondition checks) changes the flags.
 * `ExitCode`: how the lace ends in a label.
 
-`Lab` and `TLab` are interned (`treehornx.intern`, weak pools): `Lab.make(frame=..., prefix=...)` and
-`TLab.make(taint_node=..., taint_ptr=..., lab=...)` give the canonical instance of a label; a prefix is always
-canonical, because it was built by `make`. `get_tlab_id` numbers the TLabs (the names of the predicates).
+The environment of the run builds the labels (`Env.make_label(frame=..., prefix=...)` and
+`Env.make_tlabel(taint_node=..., taint_ptr=..., lab=...)`): it keeps one instance for each value, so a prefix is
+always the instance of the environment, and numbers the TLabs (`Env.get_tlab_id`, the names of the predicates).
 
-The initial labels and pairs of the Lab encoding (CAV25, Appendix C.1, C.2, C.4) are built at the end
-(`start_labels`, `backbone_labels`, `initial_pairs`, as untainted TLabs). Fields left unconstrained by the paper
-take the default value of their type: False for bool, 0 for int and NOP for event.
+The initial labels and pairs of the Lab encoding are built in `initial.py`.
 """
 
 from __future__ import annotations
 
-import weakref
 from dataclasses import dataclass, field
 from enum import Enum
-from itertools import count, islice, product
-from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Protocol, overload
+from itertools import islice
+from typing import Iterable, Iterator, overload
 
 from typing_extensions import override
 
-from treehornx.enum_models.enviroment import Env, global_env
 from treehornx.enum_models.tainting import BoolPlus, TaintPtr
-from treehornx.intern import intern
-from treehornx.symbolic_tree import Edge
 
 
 @dataclass(slots=True, frozen=True)
@@ -197,18 +191,12 @@ class ExitCode(Enum):
     O = 4  # Overflow  # noqa: E741
 
 
-@intern
-@dataclass(frozen=True, slots=True, weakref_slot=True)
+@dataclass(frozen=True, slots=True)
 class Lab:
     frame: Frame
     prefix: Lab | None = field(default=None)
     _hash: int = field(init=False)
     _length: int = field(init=False)
-
-    if TYPE_CHECKING:
-
-        @staticmethod
-        def make(*, frame: Frame, prefix: Lab | None = None) -> Lab: ...
 
     def __post_init__(self) -> None:
         # the prefix hash is cached, so including it is O(1) and keeps labels with different histories apart
@@ -281,7 +269,6 @@ class Lab:
         return zip(range(start + len(frames) - 1, start - 1, -1), reversed(frames))
 
 
-@intern
 @dataclass(frozen=True, slots=True, weakref_slot=True)
 class TLab:
     """T(σ, taint, taint_ptr): a label with the tainting flags of its node and of its pointer trails."""
@@ -290,160 +277,7 @@ class TLab:
     taint_ptr: TaintPtr
     lab: Lab
 
-    if TYPE_CHECKING:
-
-        @staticmethod
-        def make(*, taint_node: BoolPlus, taint_ptr: TaintPtr, lab: Lab) -> TLab: ...
-
-
-# ---------------------------------------------------------------------------
-# factories
-# ---------------------------------------------------------------------------
-
-
-class TLabFactory(Protocol):
-    """Builds a TLab from its fields; the engines build every TLab through one (`TLab.make` by default)."""
-
-    def __call__(self, *, taint_node: BoolPlus, taint_ptr: TaintPtr, lab: Lab) -> TLab: ...
-
-
-_NO_TAINT = TaintPtr()
-
-
-def untainted(lab: Lab) -> TLab:
-    """The TLab of `lab` with no taint (⊥ node, no trail)."""
-    return TLab.make(taint_node=BoolPlus.Bottom, taint_ptr=_NO_TAINT, lab=lab)
-
-
-_tlab_ids: "weakref.WeakKeyDictionary[TLab, int]" = weakref.WeakKeyDictionary()
-_next_tlab_id = count()
-
-
-def get_tlab_id(tlab: TLab) -> int:
-    """The id of `tlab`, assigned the first time it is asked (ids grow in the order of the requests); an equal TLab
-    has the same id as long as one of them is alive."""
-    tlab_id = _tlab_ids.get(tlab)
-    if tlab_id is None:
-        tlab_id = next(_next_tlab_id)
-        _tlab_ids[tlab] = tlab_id
-    return tlab_id
-
-
-# ---------------------------------------------------------------------------
-# initial labels and pairs (CAV25, Appendix C.1, C.2, C.4)
-# ---------------------------------------------------------------------------
-
-
-def _first_frame(num_ptrs: int, active: bool, active_child: tuple[bool, ...]) -> Frame:
-    return Frame(
-        active=active,
-        pc=0,
-        upd=(False,) * num_ptrs,
-        isnil=(False,) * num_ptrs,
-        event=NOP(),
-        active_child=active_child,
-        prev=None,
-        next=None,
-    )
-
-
-def input_shapes(e: Env = global_env()) -> Iterable[tuple[bool, ...]]:
-    """active_child flags of the first k children of an input node: the parent field never points to an input
-    child."""
-    node = e.func.node
-    return product(*(((True, False) if node.is_child_field(j) else (False,)) for j in range(e.k)))
-
-
-def backbone_labels(e: Env = global_env()) -> Iterable[TLab]:
-    """Labels of non-root nodes before the lace reaches them (CHC I).
-
-    first_frame(f) = f.active ∧ ∧_{j∈[k+1,k+m]} ¬f.active_child_j ∨
-                     ¬f.active ∧ ∧_{j∈[k+1,k+m]} f.active_child_j
-
-    The active_child flags of the first k children of an active node encode the shape of
-    the input tree, so every combination is generated (see `input_shapes`); for an inactive
-    node they are unconstrained and default to False.
-    """
-    k, m = e.k, e.m
-    num_ptrs = len(e.func.pointer_vars)
-    for named in input_shapes(e):
-        yield untainted(Lab.make(frame=_first_frame(num_ptrs, True, named + (False,) * m)))
-    yield untainted(Lab.make(frame=_first_frame(num_ptrs, False, (False,) * k + (True,) * m)))
-
-
-def start_labels(predict_next: Callable[[Lab, MutableFrame], Dir | None], e: Env = global_env()) -> Iterable[TLab]:
-    """Labels of the root holding the first frame of the lace (CHC II, predicate start).
-
-    The first frame copies active and active_child from the second one (Section 3.1), the
-    second frame has prev = − as required by initial(σ). `predict_next` sets the next direction of the second frame
-    (`LabEngine.predict_next_dir`).
-    """
-    k, m, function = e.k, e.m, e.func
-    num_ptrs, root = len(function.pointer_vars), function.ROOT
-    second_frames: list[Frame] = []
-    # non-empty input tree
-    for named in input_shapes(e):
-        second_frames.append(
-            Frame(
-                active=True,
-                pc=0,
-                upd=(False,) * num_ptrs,
-                isnil=tuple(p != root for p in range(num_ptrs)),
-                event=Here(root),
-                active_child=named + (False,) * m,
-                prev=Internal(),
-                next=None,
-            )
-        )
-    # empty input tree
-    second_frames.append(
-        Frame(
-            active=False,
-            pc=0,
-            upd=(False,) * num_ptrs,
-            isnil=(True,) * num_ptrs,
-            event=NOP(),
-            active_child=(False,) * (k + m),
-            prev=Internal(),
-            next=None,
-        )
-    )
-    for f2 in second_frames:
-        first = Lab.make(frame=_first_frame(num_ptrs, f2.active, f2.active_child))
-        second = f2.to_mut()
-        second.next = predict_next(first, second)
-        yield untainted(Lab.make(frame=second.to_frozen(), prefix=first))
-
 
 def is_initial(sigma: Lab) -> bool:
     """initial(σ) = ¬σ.avail^2 ∧ σ.prev^2 = −: the frames of a non-root node are all entered from above or below"""
     return len(sigma) >= 2 and sigma[2].prev == Internal()
-
-
-def consistent_first_frames(tau: Lab, j: int, sigma: Lab, k: int) -> bool:
-    """(initial(σ) ∨ σ.active^1) ∧ (τ.active^1 → σ.active^1) ∧ (j > k → ¬τ.active^1) ∧
-    σ.active_child^1_j = τ.active^1
-
-    The child index j is 0-based, so the auxiliary children are those with j >= k.
-    """
-    sigma_1, tau_1 = sigma[1], tau[1]
-    return (
-        (is_initial(sigma) or sigma_1.active)
-        and (not tau_1.active or sigma_1.active)
-        and (j < k or not tau_1.active)
-        and sigma_1.active_child[j] == tau_1.active
-    )
-
-
-def initial_pairs(starts: Iterable[TLab], backbones: Iterable[TLab], e: Env = global_env()) -> Iterable[Edge[TLab]]:
-    """Pairs (σ, τ, j) where τ is the label of the j-th child of σ before the lace reaches it.
-
-    With a single frame in τ, consistent_child reduces to consistent_first_frames.
-    """
-    k, m = e.k, e.m
-    backbones = list(backbones)
-    for sigma in [*starts, *backbones]:
-        for tau in backbones:
-            for j in range(k + m):
-                if consistent_first_frames(tau.lab, j, sigma.lab, k):
-                    yield Edge(sigma, tau, j)

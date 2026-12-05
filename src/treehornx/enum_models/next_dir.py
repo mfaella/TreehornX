@@ -76,7 +76,8 @@ def predict_next_dir(label: Lab, f: MutableFrame, e: Env = global_env()) -> Dir 
     """Direction of the step leaving `f` once appended to `label`, None if the lace ends at `f` or is stuck.
 
     Every field of `f` but `next` must be set."""
-    sigma = Lab.make(frame=f.to_frozen(), prefix=label)
+    # a probe: the label is never stored, its frame still lacks `next`, so it is built outside the environment
+    sigma = Lab(frame=f.to_frozen(), prefix=label)
     frame = sigma.frame
     if isinstance(frame.event, (ERR, OOM)) or isinstance(e.func[frame.pc], ir.Exit) or len(sigma) > e.n:
         return None

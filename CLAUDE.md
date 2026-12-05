@@ -46,7 +46,7 @@ uv run python scripts/benchmarks.py [--only SUBSTR] [--timeout S] [--out FILE.cs
   keyword-only `X.make(field=...)`, which returns the live instance with the same fields (key = field values in
   parameter order + their types, so `True`/`1` and keyword order do not matter; weak pool; optional static
   `__intern_args__` normalizes the arguments; `reset_pool(cls)`, `pool_of(cls)`). Pyright does not see `make`:
-  each class declares its signature under `TYPE_CHECKING`. Interned classes: `Lab`, `TLab`.
+  each class declares its signature under `TYPE_CHECKING`. Interned class: `MustEngine.Bottom`.
 - `docs/replicating_benchmarks.md` explains how to reproduce the paper benchmarks (they were produced on the `post`
   branch).
 - Tree-shape tests: `tests/integration/test_tree_shape.py` (`*_shape_*` programs, each also checked memory safe;
@@ -77,13 +77,15 @@ uv run python scripts/benchmarks.py [--only SUBSTR] [--timeout S] [--out FILE.cs
    The `symbolic` package holds what is generic: `SymbolicEngine[S, C]` over states S and child indices C,
    `Edge[S, C]` (`Pair = Edge[S, int]`; build edges with `Edge(...)`, pyright cannot infer S through the alias),
    `SymbolicTree[S, C]` (fields `edges`, `roots`, `arity`, `leaves`, the splits; it is both the single constructor argument of the engine and the result of `finals()`). The engine keeps plain sets (no interning):
-   the states are interned by `TLab.make` (`@intern`; `TaintingEngine` takes it as its keyword-only
-   `TLabFactory`), its `Lab` by `Lab.make` (a prefix is always canonical); `labels.py::get_tlab_id` gives each TLab
-   an id the first time it is asked (the runner asks in the order of the pairs, so the predicates `<name><id>` come
-   out in a fixed order). **There is one label type,
-   `TLab.make(taint_node=, taint_ptr=, lab=)`** (`enum_models/labels.py`, with `Lab` and `ExitCode`): `lab` is a
-   `Lab`, an immutable linked list of `Frame`s (equality walks the prefixes, the hash is cached), built only with
-   `Lab.make(frame=, prefix=)`. `enum_models/frame.py` holds `Frame`/`MutableFrame`, the directions `Dir`
+   the labels are built by the environment of the run (`enum_models/enviroment.py::Env`, passed to the engines,
+   the factories and `ConstraintsBuilder.env`): `env.make_label(frame=, prefix=)` and
+   `env.make_tlabel(taint_node=, taint_ptr=, lab=)` keep one instance for each value (strong references, for the
+   whole run) and number the instances in the order of creation (`env.get_lab_id`, `env.get_tlab_id`; a prefix and
+   the `lab` of a TLab must be instances of the same environment). `CHCSystem.from_tree` sorts the labels by
+   `label.builder.env.get_tlab_id`, so the predicates come out in a fixed order. **There is one label type,
+   `TLab`** (`enum_models/labels.py`, with `Lab` and `ExitCode`): `lab` is a `Lab`, an immutable linked list of
+   `Frame`s (equality walks the prefixes, the hash is cached). The constructors `Lab(...)`/`TLab(...)` build a
+   label outside the environment: only `next_dir.predict_next_dir` does it, for a probe label that is never stored. `enum_models/frame.py` holds `Frame`/`MutableFrame`, the directions `Dir`
    (`Up | Internal | Down`) and the events `Event`. `LabEngine` is a `SymbolicEngine[TLab]`
    whose `step_int/step_up/step_down` unwrap `.lab`, run the Lab steps (`step_int_lab`, `step_up_lab`,
    `step_down_lab`, on `Lab`) and wrap the results with `untainted` (⊥ node, no trail). The taints stay empty unless
@@ -98,9 +100,10 @@ uv run python scripts/benchmarks.py [--only SUBSTR] [--timeout S] [--out FILE.cs
    hooks). Then a DFS from the final roots keeps
    the saturated edges to final children. Infinite trees (a label paired with itself while the lace walks down a
    list) are dropped: their clauses have no base case, so they cannot change the verdict.
-   Initial labels/pairs come from the end of `enum_models/labels.py` (CHC I/II: `start_labels` and `backbone_labels`
-   return untainted TLabs, `initial_pairs` edges of TLabs; `start_labels` takes `LabEngine.predict_next_dir` as an
-   argument, so `labels.py` does not import `next_dir.py`), step predicates of Appendix C are methods
+   Initial labels/pairs come from `enum_models/initial.py` (CHC I/II: `start_labels` and `backbone_labels`
+   return untainted TLabs, `initial_pairs` edges of TLabs, `untainted(lab, env)`; `start_labels` takes
+   `LabEngine.predict_next_dir` as an argument, so `initial.py` does not import `next_dir.py`; `labels.py` imports
+   no environment, because `enviroment.py` imports it), step predicates of Appendix C are methods
    `step_*_{int,ext,down}`, auxiliary predicates (`points_here`, `stop_rewind`, `rewind_target`, …) live in
    `enum_models/helpers.py`.
 3. **Data constraints** — `analysis/chc/Lab/system.py::build_lab` keeps the final labels and pairs (`LabCHC.tree` is a
