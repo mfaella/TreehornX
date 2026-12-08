@@ -14,12 +14,10 @@ class FeatureFlags:
     """`--prune-pairs`: before the tainting, remove the Lab pairs whose data constraints yices2 finds unsatisfiable
     (`chc/Lab/prune.py`)."""
     eq_prop: int = 0
-    """`--eq-prop`: the equality must analysis (`analysis/constr/phases.py::eq_phase`); the symbols of a class leave the
-    predicate arguments but one. 0 off, 1 bottom-up, 2 bottom-up then top-down."""
+    """`--eq-prop`: not available in the current pipeline (the must analysis of equalities and constants is
+    `analysis/abstract_interpretation/MustEqConstEngine.py`, on the clauses of `analysis/commons/clause.py`)."""
     const_prop: int = 0
-    """`--const-prop`: the constant propagation (`analysis/constr/phases.py::const_phase`); the symbols equal to a
-    constant leave the predicate arguments, the labels without a feasible derivation are removed. 0 off, 1
-    bottom-up, 2 bottom-up then top-down."""
+    """`--const-prop`: not available in the current pipeline (see `eq_prop`)."""
     late_constraints: bool = False
     """`--late-constraints`: the constraints of a label with children are in the clauses of its last child
     (`CHCSystem.from_tree(late=True)`)."""

@@ -39,8 +39,6 @@ from treehornx.main import (
     PRE,
     PostType,
     PreType,
-    Stats,
-    preprocess,
     with_parent_field,
     without_memory_errors,
 )
@@ -167,7 +165,7 @@ def tainting(env: Env) -> tuple[TaintingEngine, SymbolicTree[TLab]]:
 
 
 def make_tree(config: TestConfig) -> SymbolicTree[ConstrTLab]:
-    """The tree of `config`, built like `main.run_check`: lift to `ConstrTLab`, then the phases of `config.flags`."""
+    """The tree of `config`, built like `main.run_check`: lifted to `ConstrTLab`."""
     env = make_env(load(config.program, config.parent), config.m, config.n)
     ctx = PRE[config.pre]() if config.pre is not None else None
     if config.layer == "pre":
@@ -185,8 +183,7 @@ def make_tree(config: TestConfig) -> SymbolicTree[ConstrTLab]:
             builder = ConstraintsBuilder(
                 pre=ctx, post=post_ctx, env=env, label_error=post_label_error(engine, post_ctx)
             )
-    lifted = tree.map(lambda _, label: ConstrTLab(label, builder))
-    return preprocess(config.layer, lifted, config.flags, Stats())
+    return tree.map(lambda _, label: ConstrTLab(label, builder))
 
 
 def make_parts(config: TestConfig) -> list[SymbolicTree[ConstrTLab]]:

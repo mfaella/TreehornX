@@ -16,9 +16,6 @@ A `ConstrTLab` gives everything the CHC systems read from a node:
 The base class holds the constraints of the TLab, made by its `ConstraintsBuilder`: the Lab encoding and, when the
 builder has them, the precondition (its states, ψ, ψ_F) and the negated postcondition A¬post (its states and the
 constraints S1-S4); the taints are in the TLab.
-Each phase builds, from a label and the result of its analysis, a new label that changes the constraints:
-`EqConstrTLab` replaces each class of equal symbols by a new symbol, `ConstConstrTLab` each symbol equal to a
-constant by the constant (both with pysmt's `FNode.substitute`).
 """
 
 from __future__ import annotations
@@ -83,20 +80,24 @@ class ConstrTLab:
         return [i for i in range(1, a + 1) if i in (1, a) or lab[i].prev != Internal() or lab[i].next != Internal()]
 
     @cached_property
-    def _states(self) -> tuple[FNode, ...]:
+    def _post_states(self) -> tuple[FNode, ...]:
         """The states of the automata of the builder: the precondition, then A¬post."""
-        pre = self.builder.pre_symbols(self.tlab)
         post = self.builder.post_symbols(self.tlab)
-        return (*pre, *post)
+        return tuple(post)
+
+    @cached_property
+    def _pre_states(self) -> tuple[FNode, ...]:
+        pre = self.builder.pre_symbols(self.tlab)
+        return tuple(pre)
 
     @cached_property
     def _symbols(self) -> tuple[FNode, ...]:
-        return (*self.builder.label_symbols(self.tlab.lab), *self._states)
+        return (*self._pre_states, *self.builder.label_symbols(self.tlab.lab), *self._post_states)
 
     @cached_property
     def _args(self) -> tuple[FNode, ...]:
         frames = (s for i in self._kept_frames() for s in self.builder.frame_symbols(i))
-        return (*frames, *self._states)
+        return (*self._pre_states, *frames, *self._post_states)
 
     def symbols(self, role: Role | None = None) -> list[FNode]:
         """All the symbols of the label, in order: the data of every frame (those that are not arguments of the

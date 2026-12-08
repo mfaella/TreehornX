@@ -3,6 +3,7 @@
 import csv
 import json
 import math
+import resource
 import shutil
 import sys
 import time
@@ -12,9 +13,9 @@ from typing import Annotated, Callable, Literal, TypeAlias, cast
 
 import typer
 from humanfriendly import format_timespan
+from pysmt.typing import _FunctionType  # pyright: ignore[reportPrivateUsage]
 
 from treehornx import ir
-from treehornx.analysis.abstract_interpretation import MustConstantEngine, MustEqualityEngine
 from treehornx.analysis.chc.solvers import (
     CHCSolver,
     EldaricaSolver,
@@ -146,19 +147,23 @@ class Stats:
     prune_pairs_checked: int = 0
     prune_pairs_removed: int = 0
     prune_pairs_unknown: int = 0
-    phase_elapsed_time: dict[str, float] = field(default_factory=dict[str, float])
-    """The time of the preprocessing phases of each check (`<check>`)."""
-    phase_args_before: dict[str, int] = field(default_factory=dict[str, int])
-    """The predicate arguments (sum over the labels) before each phase (`<check>_<phase>`)."""
-    phase_args_after: dict[str, int] = field(default_factory=dict[str, int])
-    phase_labels_count: dict[str, int] = field(default_factory=dict[str, int])
-    phase_removed_count: dict[str, int] = field(default_factory=dict[str, int])
-    """The labels removed by each phase (without a feasible derivation)."""
     systems_count: dict[str, int] = field(default_factory=dict[str, int])
     predicates_count: dict[str, int] = field(default_factory=dict[str, int])
     clauses_count: dict[str, int] = field(default_factory=dict[str, int])
     """The clauses of every system of the check, queries included."""
     queries_count: dict[str, int] = field(default_factory=dict[str, int])
+    system_args_count: dict[str, int] = field(default_factory=dict[str, int])
+    """The arguments of the predicates of every system of the check (sum of the arities)."""
+    memory_peak_mb: dict[str, float] = field(default_factory=dict[str, float])
+    """The peak resident memory of the process (MB) after each step, so far."""
+    solver_memory_peak_mb: dict[str, float] = field(default_factory=dict[str, float])
+    """The peak resident memory of the largest solver process (MB) after each check, so far."""
+
+    def record_memory(self, step: str) -> None:
+        self.memory_peak_mb[step] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+
+    def record_solver_memory(self, check: str) -> None:
+        self.solver_memory_peak_mb[check] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024
 
     def start_check(self, check: str, systems: int) -> None:
         """Sets the number of systems of `check` and zeroes its times."""
@@ -187,9 +192,6 @@ class Stats:
 # verification steps
 # ---------------------------------------------------------------------------
 
-
-TOP_DOWN_LEVEL = 2
-"""The level of `--eq-prop`/`--const-prop` that also runs the top-down pass."""
 
 EXIT_CODES: dict[str, ExitCode] = {"ERR": ExitCode.E, "OOM": ExitCode.M, "LABEL_OVERFLOW": ExitCode.O}
 """The memory checks: one system per exit status reached by the enumeration."""
@@ -349,8 +351,11 @@ def verify(
     no output tree is accepted by it. Every system is on the inputs accepted by `pre_ctx`."""
     env = Env(function, len(function.node.pointer_fields), m, n)
     stats = Stats()
+    if flags.eq_prop or flags.const_prop:
+        warning("--eq-prop and --const-prop are not available in the current pipeline, they are ignored.")
 
     lab_tree, stats.generation_elapsed_time = progress("Generating labels", lambda: LabEngine(env).finals())
+    stats.record_memory("labels")
     stats.labels_count = len(lab_tree.labels)
     stats.largest_label_length = max((len(label.lab) for label in lab_tree.labels), default=0)
     console.print(f"Label generation completed in {format_timespan(stats.generation_elapsed_time)}.")
@@ -385,6 +390,7 @@ def verify(
 
     (engine, shape_tree), stats.taints_generation_elapsed_time = progress("Generating taints", taint)
     stats.tainted_labels_count = len(shape_tree.labels)
+    stats.record_memory("taints")
     console.print(
         f"Taint generation completed in {format_timespan(stats.taints_generation_elapsed_time)}: "
         f"{stats.tainted_labels_count} tainted labels."
@@ -439,35 +445,10 @@ def without_memory_errors(tree: SymbolicTree[TLab], env: Env) -> SymbolicTree[TL
     return kept.filter_edges(lambda _: True)
 
 
-def args_count(tree: SymbolicTree[ConstrTLab]) -> int:
-    """The predicate arguments, summed over the labels."""
-    return sum(len(label.args()) for label in tree.labels)
-
-
-def preprocess(
-    check: str, tree: SymbolicTree[ConstrTLab], flags: FeatureFlags, stats: Stats
-) -> SymbolicTree[ConstrTLab]:
-    """The phases of `flags`: the equality must analysis (`--eq-prop`), then the constant propagation
-    (`--const-prop`). Level 2 also runs the top-down pass."""
-    phases: list[tuple[str, int, Callable[[SymbolicTree[ConstrTLab], bool], SymbolicTree[ConstrTLab]]]] = [
-        ("eq", flags.eq_prop, lambda t, top_down: MustEqualityEngine(t, top_down).outputs()),
-        ("const", flags.const_prop, lambda t, top_down: MustConstantEngine(t, top_down).outputs()),
-    ]
-    for name, level, phase in phases:
-        if level == 0:
-            continue
-        key = f"{check}_{name}"
-        stats.phase_args_before[key] = args_count(tree)
-        before = tree
-        tree, elapsed = progress(f"Running the {name} phase on {check}", lambda: phase(before, level >= TOP_DOWN_LEVEL))
-        stats.phase_elapsed_time[key] = elapsed
-        stats.phase_args_after[key] = args_count(tree)
-        stats.phase_labels_count[key] = len(tree.labels)
-        console.print(
-            f"{name} phase on {check} in {format_timespan(elapsed)}: {stats.phase_args_before[key]} -> "
-            f"{stats.phase_args_after[key]} predicate arguments."
-        )
-    return tree
+def arity_sum(system: CHCSystem) -> int:
+    """The arguments of the predicates used by the clauses of `system`, summed."""
+    used = {p.symbol_name(): p for c in system.clauses for p in predicates(c)}
+    return sum(len(cast("_FunctionType", p.symbol_type()).param_types) for p in used.values())
 
 
 def write_system(system: CHCSystem, path: Path | None, print_chc: bool, check: str) -> None:
@@ -513,6 +494,7 @@ def build_system(
     )
     stats.system_creation_elapsed_time[check] += elapsed
     counts = system_counts(system)
+    stats.system_args_count[check] = stats.system_args_count.get(check, 0) + arity_sum(system)
     console.print(
         f"CHC system {name} created in {format_timespan(elapsed)}: {counts[0]} predicates, {counts[1]} clauses."
     )
@@ -547,14 +529,13 @@ def run_check(
     flags: FeatureFlags,
     stats: Stats,
 ) -> None:
-    """Lifts `tree` to `ConstrTLab` with `builder`, runs the phases, then builds, dumps, prints and solves the system
+    """Lifts `tree` to `ConstrTLab` with `builder`, then builds, dumps, prints and solves the system
     of `check` (`CHCSystem.from_tree`).
 
     With `flags.split` > 0 the tree is split first (`SymbolicTree.split`) and each part gets its own system: `smt2`
     writes them into `<function>_<check>_split<N>/` with an `index.csv`, and the check is sat iff every system is sat
     (solving stops at the first unsat one; `timeout` is the budget of all the systems together)."""
     lifted = tree.map(lambda _, label: ConstrTLab(label, builder))
-    lifted = preprocess(check, lifted, flags, stats)
 
     if flags.split == NO_SPLIT:
         parts = [lifted]
@@ -595,6 +576,8 @@ def run_check(
         if status is Status.UNKNOWN:
             result = Status.UNKNOWN
 
+    stats.record_memory(f"{check}_systems")
+    stats.record_solver_memory(check)
     if folder is not None:
         write_index(folder, rows, check)
 
@@ -686,8 +669,7 @@ def verify_cmd(
             "--eq-prop",
             min=0,
             max=2,
-            help="equality must analysis: the symbols equal in every derivation of a label leave the predicate "
-            "arguments but one: 0 off, 1 bottom-up, 2 bottom-up then top-down",
+            help="equality must analysis (not available in the current pipeline, ignored)",
         ),
     ] = 0,
     const_prop_level: Annotated[
@@ -696,9 +678,7 @@ def verify_cmd(
             "--const-prop",
             min=0,
             max=2,
-            help="constant propagation: the symbols equal to a constant in every derivation of a label leave the "
-            "predicate arguments, the labels without a feasible derivation are removed: 0 off, 1 bottom-up, "
-            "2 bottom-up then top-down",
+            help="constant propagation (not available in the current pipeline, ignored)",
         ),
     ] = 0,
     late_constraints: Annotated[

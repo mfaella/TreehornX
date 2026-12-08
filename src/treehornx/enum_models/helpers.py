@@ -24,8 +24,34 @@ from treehornx.enum_models.labels import (
     Rewind,
     TLab,
     Up,
+    is_initial,
 )
 from treehornx.enum_models.tainting import BoolPlus, TaintPtrCoord
+
+
+# ---------------------------------------------------------------------------
+# Lab characterization
+# ---------------------------------------------------------------------------
+
+
+def is_input_node(lab: Lab) -> bool:
+    """The node of `lab` is in the input tree."""
+    return lab[1].active
+
+
+def is_root_node(lab: Lab) -> bool:
+    """`lab` is the label of the root."""
+    return is_initial(lab)
+
+
+def is_input_leaf(lab: Lab) -> bool:
+    """The node of `lab` is in the input tree and has no input child."""
+    return is_input_node(lab) and not any(lab[1].active_child)
+
+
+def is_leaf(lab: Lab) -> bool:
+    """The node of `lab` has no children: it is not in the input tree and it is not the root (`LabEngine` leaves)."""
+    return not is_input_node(lab) and not is_initial(lab)
 
 
 # ---------------------------------------------------------------------------

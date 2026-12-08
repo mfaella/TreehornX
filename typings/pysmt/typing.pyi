@@ -132,7 +132,7 @@ class _FunctionType(PySMTType):
     _instances = ...
     def __init__(self, return_type, param_types) -> None: ...
     @property
-    def param_types(self):  # -> tuple[Any, ...]:
+    def param_types(self) -> tuple[PySMTType, ...]:
         """Returns the arguments of the Function Type.
 
         E.g.,  F: (Bool -> Bool) -> Real

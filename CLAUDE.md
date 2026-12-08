@@ -46,7 +46,7 @@ uv run python scripts/benchmarks.py [--only SUBSTR] [--timeout S] [--out FILE.cs
   keyword-only `X.make(field=...)`, which returns the live instance with the same fields (key = field values in
   parameter order + their types, so `True`/`1` and keyword order do not matter; weak pool; optional static
   `__intern_args__` normalizes the arguments; `reset_pool(cls)`, `pool_of(cls)`). Pyright does not see `make`:
-  each class declares its signature under `TYPE_CHECKING`. Interned class: `MustEngine.Bottom`.
+  each class declares its signature under `TYPE_CHECKING`. Interned class: `abstract_interpretation/bottom.py::Bottom`.
 - `docs/replicating_benchmarks.md` explains how to reproduce the paper benchmarks (they were produced on the `post`
   branch).
 - Tree-shape tests: `tests/integration/test_tree_shape.py` (`*_shape_*` programs, each also checked memory safe;
@@ -56,9 +56,9 @@ uv run python scripts/benchmarks.py [--only SUBSTR] [--timeout S] [--out FILE.cs
 - Postcondition tests: `tests/integration/test_post.py` (programs that are memory safe and build a tree, with
   `pre`/`post` pairs), `test_cli_post.py`, `tests/unit/analysis/chc/test_post_symbols.py`. `TestConfig.layer = "post"` with
   `TestConfig.post` selects `Post.make_system`.
-- Must-analysis tests: `tests/unit/analysis/abstract_interpretation/must/test_must.py` (`UnionFind`, `MustEqualityEngine`,
-  `MustConstantEngine`, `EqConstrTLab` on labels built by hand: `must_helpers.py::FakeLabel`; `conftest.py` installs a
-  stub of `commons.ConstrTLab` only when the real one cannot be imported).
+- Must-analysis tests: `tests/unit/analysis/abstract_interpretation/test_eq_const.py` (facts, positions, join,
+  `representatives`), `test_must_eq_const.py` (the engine on the clauses of a program: fewer arguments, no replaced
+  symbol, no `x = x`, forward and backward fixpoints, backward removes more arguments), `tests/integration/test_eq_const_clauses.py` (z3 verdicts after the analysis).
 - ConstrTLab tests: `tests/unit/analysis/chc/test_constr_tlab.py` (printed predicates take exactly `args`, the
   symbols removed by the phases leave the clauses, the phases compose in both orders).
 
@@ -130,41 +130,9 @@ uv run python scripts/benchmarks.py [--only SUBSTR] [--timeout S] [--out FILE.cs
      `pre_s<j>_X` (`constr/pre.py::PreSymbols`, `symbols.py::PreNodeState`/`PreSlotState`); constraints ψ (frame-1 fields, through
      `label.rename`; nil for a non-input child) and, at a root, ψ_F (or `accept_empty` for an empty input);
      consistency `pre_s<j> = child's pre_n`. Without `--pre` the phase is not applied (every input accepted).
-   - `eq_phase(tree, level)` → `EqConstrTLab(label, classes)`: must analysis of the var = var conjuncts by
-     `abstract_interpretation/MustEqualityEngine.py` on `abstract_interpretation/MustEngine.py` (see below). Its fact is
-     a `networkx.utils.UnionFind[int]` on the positions of the state's arguments (`i` is `lab.args()[i]`;
-     `utils/union_find.py`, with `of`, `join`, `meet`, `transform`, `restrict`, `partition`, `equal`; the module names
-     the operations by the order on facts, the engine by the order on concrete states, so the engine's `meet` is
-     `union_find.join` and the engine's `join` is `union_find.meet`). `apply` turns the classes of positions back into
-     sets of argument symbols. `EqConstrTLab` takes `Iterable[set[FNode]]` and builds its mapping: every class of two or more arguments leaves
-     the arguments and is replaced by a new symbol (`commons.symbol_generator`: `I<k>` for Int, `B<k>` for Bool, names
-     already in the arguments are skipped) that takes the place of the first symbol of the class. `level` is accepted
+   - The must analysis of equalities and constants no longer runs on the tree: it runs on the clauses of
+     `analysis/commons/clause.py` (`MustEqConstEngine`, see Repository notes). `--eq-prop`/`--const-prop` are accepted
      and ignored.
-   - `const_phase(tree, level)` → `ConstConstrTLab(label, consts)`: `MustConstantEngine`, whose fact is `ConstFacts[int]`
-     (`consts`: position → constant, closed under `eqs`, a `UnionFind[int]` of the var = var facts that moves the
-     constants across edges; `ConstFacts[V]` is generic, with `restrict` and `transform`). The symbols equal to a constant leave the arguments. Two constants in one class are a clash: the
-     meet is `BOTTOM`, the alternative is dropped, and a label without a feasible derivation keeps its state unchanged
-     in `outputs()`.
-   `MustEngine[F]` (`abstract_interpretation/MustEngine.py`) uses the order of concrete states: `BOTTOM` is `false` (no
-   derivation, found yet), `meet` (⊓) is the conjunction of the facts of one derivation (parent, child, edge; it may
-   return `BOTTOM`), `join` (⊔) the facts common to the alternatives of a slot, `up(e, f)`/`down(e, f)` the facts
-   that the child/parent of the edge `e` (with facts `f`) and the edge give on the symbols of the other node;
-   `equal` compares two facts (the worklist uses it, override it when F has no value equality); `label_facts(lab)` the
-   facts of a label on its arguments. `up` and `down` are cached by (edge, `fact_key(f)`) (default `f`; the
-   equality engine keys a `UnionFind` by its partition, the domain engine by the values of its domains); `cache_hits`
-   counts the reuses. Every value is on one state, so the engine knows no role. Both analyses extend
-   `MustEngine` directly and work on numbers, not symbols: `numbering(symbols)` (`MustEqualityEngine.py`) gives the
-   i-th symbol the number `i` and the other symbols of the constraints (the quantified ones) new numbers after them.
-   `label_facts` numbers `lab.args()` and keeps `0 … k-1`; `edge_facts(e)` numbers the parent's arguments (role
-   `Parent()`) `0 … n-1` and the child's (role `Slot(j)`) `n … n+m-1` in the consistency constraints. `up` shifts the
-   child's facts by `n`, meets them with the edge and keeps `0 … n-1`; `down` meets the parent's facts with the edge,
-   keeps `n … n+m-1` and shifts them back by `-n`. Bottom-up pass: a leaf has its own facts, a state meets
-   the facts of its label with `up` of each alternative child and joins the alternatives of each slot in index order.
-   Top-down pass (`top_down`, default True): a root keeps its bottom-up result; a state joins, over its parents, the
-   meet of its own bottom-up result and `down` of the parent's top-down result (so the facts of the siblings reach it
-   through the parent). Both passes are least fixpoints from `BOTTOM`; `result(label)` is the top-down
-   result, else the bottom-up one, else the facts of the label (`outputs()` reads it). `EqConstrTLab` and `ConstConstrTLab` substitute the
-   symbols of their `mapping` (by a symbol or a constant) in the constraints of `label` and in `rename`.
    - `domain_phase` (`--domain-prop L`, `--domain-solver NAME`) → `RefinedConstrTLab(label, refinements)`:
      `MustDomainEngine`, whose fact is a tuple of domains (`abstract_interpretation/domains.py`: `AbstractIntDomain`,
      a set of at most 3 values, then an interval whose bounds move at most 3 times before they are dropped;
@@ -205,10 +173,8 @@ uv run python scripts/benchmarks.py [--only SUBSTR] [--timeout S] [--out FILE.cs
    - `--error-check` (`error_check.py::check_errors`, after the phases): a label may raise the error when its
      constraints and its error are satisfiable (solver of `--domain-solver`), an edge likewise; the roots that cannot
      reach a raising label or edge are removed (their query cannot fire).
-   `main.py::preprocess(tree, flags)` applies eq, const, offset, dbm, then domain (`--eq-prop`, `--const-prop`,
-   `--offset-prop`, `--dbm-prop`, `--domain-prop`), then the error check; the CLI order is lift (builder with `pre`
-   for `--pre`, `not_post` for
-   `--post`) → pre → eq → const → offset → dbm → domain → error check, then `--split`, then the runner.
+   `main.py` applies no phase: lift (builder with `pre` for `--pre`, `not_post` for `--post`), then `--split`, then
+   `CHCSystem.from_tree`.
 5. **Bottom-up run (the whole system)** — `analysis/chc/pre/runner.py::BotUpAutomataRunner` (over `ConstrTLab`)
    attaches a predicate `<name><id>` to every label; **its arguments are exactly `label.args(role)` plus the error
    flag `e`**, and nothing rewrites the clauses afterwards (no clause cleaning). Clauses carry `label.constraints`
@@ -344,8 +310,24 @@ everything. The implementation follows the paper's "Efficient Implementation" fu
 
 - `src/treehornx/analysis/` is the parent package of the analyses: `chc` (the CHC encoding described above), `commons`
   (`ConstrTLab`, `symbol_generator`), `constraints`, `engines` (the generic symbolic engine and tree) and
-  `abstract_interpretation` (`MustEngine` and the equality and constant must analyses). The terms are pysmt
-  formulas (no in-house term package).
+  `abstract_interpretation`. The terms are pysmt formulas (no in-house term package).
+- `analysis/commons/clause.py` is the new encoding (predicates (TLab, slot), `Predicate`, `Clause`, `clauses_from_tree`,
+  `AnalysisContext`); it is not wired into `main.py` yet. `Predicate` and `Clause` take `classes` (sets of equal
+  symbols) and `constants`: the symbols, the quantified ones included, are replaced by their representative
+  (`eq_const.py::representatives`: first argument, else first by name) or constant, the replaced arguments leave the
+  predicate, and the trivial conjuncts (`x = x`) are removed. The predicate names are `THX<tlab id>_<slot|c>`, so two
+  systems with other argument types (two programs, or a system before and after the analysis) need two pysmt
+  environments.
+- `abstract_interpretation/ClauseMustEngine.py::ClauseMustEngine[F]`: least fixpoints on the clauses, with worklists
+  on the predicates; the value of P is F on the positions of `P.arguments()`. Forward: `post(c) = alpha(body(c),
+  head terms)`, the body being the constraints and `gamma` of the forward values of the premises; `forward[P]` is
+  the join over the clauses with head P. Backward (`backward=True`, default): `pre(c, i) = alpha(body(c) and
+  gamma(backward[head]), terms of premise i)` (the other premises keep their forward values; a query has no head
+  part); `backward[P]` is the join over the places where P is a premise, started from the premises of the queries.
+  It moves the node constraints of the last-edge clause down to the chain predicates (s, j). `values()` is the
+  backward result. Subclass `MustEqConstEngine` (facts `eq_const.py::EqConstFacts[int]`): `outputs()` drops the
+  predicates at `BOTTOM` and the clauses whose `result_body` clashes, and gives every predicate and clause its
+  classes and constants.
 - `notes/predicates.md` (+ `notes/rsc/*.png`) is the reference list of the paper's predicates/formulas the engine
   implements; consult it alongside the PDF when touching a `step_*` method.
 - The entry points are `analysis/chc/Lab/system.py::build_lab` and the `make_system` of `analysis/chc/pre`,

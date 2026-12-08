@@ -38,8 +38,8 @@ CASES = params(
         m=1,
         parent="parent",
         pre="rb",
-        # one system per maximal body, with the equality must analysis (bottom-up and top-down)
-        flags=FeatureFlags(split=SPLIT_BY_PARTIAL_BODY, eq_prop=2),
+        # one system per maximal body
+        flags=FeatureFlags(split=SPLIT_BY_PARTIAL_BODY),
         # z3 5.3.3 with the Spacer options of PROPOSALS_REPORT.md (Z1)
         solver="z3_best",
         timeout=1200,
