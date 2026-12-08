@@ -21,22 +21,22 @@ PROGRAM = C_FILES / "bst_pre_shape_left_greater.c"
 @pytest.mark.parametrize(("pre", "expected"), [(None, "unsat"), ("bst", "sat")])
 def test_verify_reports_tree_shape(pre: str | None, expected: str) -> None:
     solver = Z3Solver(solver_dir("z3"))
-    ctx = PRE[pre]() if pre else None
-    stats = verify(parse_file(str(PROGRAM)), 128, 0, ctx, False, False, solver, 120, FeatureFlags(), tree_shape=True)
+    ctx = PRE[pre] if pre else None
+    stats = verify(parse_file(str(PROGRAM)), 128, 0, ctx, None, False, solver, 120, FeatureFlags(), tree_shape=True)
     assert stats.outcome[TREE_SHAPE] == expected
     assert stats.tainted_labels_count > 0
 
 
 def test_verify_without_tree_shape_skips_it() -> None:
-    stats = verify(
-        parse_file(str(PROGRAM)), 128, 0, None, False, False, Z3Solver(solver_dir("z3")), 120, FeatureFlags()
-    )
+    stats = verify(parse_file(str(PROGRAM)), 128, 0, None, None, False, Z3Solver(solver_dir("z3")), 120, FeatureFlags())
     assert TREE_SHAPE not in stats.outcome
 
 
 def test_cli_dumps_the_tree_shape_system(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
-    result = CliRunner().invoke(app, ["verify", str(PROGRAM), "--tree-shape", "--pre", "bst", "--smt2"])
+    result = CliRunner().invoke(
+        app, ["verify", str(PROGRAM), "--tree-shape", "--pre", "bst", "--smt2", str(tmp_path), "--no-check-sat"]
+    )
     assert result.exit_code == 0, result.output
     dumped = tmp_path / f"{PROGRAM.stem}_{TREE_SHAPE}.smt2"
     text = dumped.read_text()
@@ -48,9 +48,9 @@ def test_cli_dumps_the_tree_shape_system(tmp_path: Path, monkeypatch: pytest.Mon
 
 def test_cli_solves_the_tree_shape_system() -> None:
     solvers_dir = solver_dir("z3")
-    args = ["verify", str(PROGRAM), "--tree-shape", "--pre", "bst", "--check-sat"]
+    args = ["verify", str(PROGRAM), "--tree-shape", "--pre", "bst"]
     if solvers_dir is not None:
-        args += ["--solvers-dir", str(solvers_dir)]
+        args += ["--z3", str(solvers_dir / Z3Solver.NAME)]
     result = CliRunner().invoke(app, args)
     assert result.exit_code == 0, result.output
     assert TREE_SHAPE in result.output

@@ -25,17 +25,23 @@ uv run task verify                        # format + validate + coverage (what C
 uv run pytest tests/integration/test_lab_chc.py -k sll_safe_find   # single case
 uv run pytest -m "not slow"                                         # skip verification runs taking minutes
 
-uv run treehornx verify FILE.c --pre bst -m 1 -n 128 --check-sat         # CLI (Z3 by default, --eldarica, --golem, --portfolio)
-uv run treehornx verify FILE.c --smt2                                   # dump one SMT-LIB2 system per exit status
-uv run treehornx verify FILE.c --tree-shape --pre bst --check-sat       # also check that the output heap is a tree
-uv run treehornx verify FILE.c --pre bst --post bst --check-sat         # also check that the output tree is a bst
+uv run treehornx verify FILE.c --pre bst -m 1 -n 128                    # CLI: builds and solves the systems with z3
+uv run treehornx verify FILE.c --smt2 . --no-check-sat                  # only write one SMT-LIB2 system per exit status
+uv run treehornx verify FILE.c --tree-shape --pre bst --z3 ./z3         # also check that the output heap is a tree
+uv run treehornx verify FILE.c --pre bst --post bst --split 1 --prop 2  # also check that the output tree is a bst
 ```
 
+- The CLI solves with z3 only (`--check-sat` is the default, `--no-check-sat` turns it off): the binary of `--z3 PATH`,
+  else the z3 on `PATH` (under `uv run`, the venv's z3 of `z3-solver` comes first). `main.make_solver` gives it
+  `main.BEST_Z3_OPTIONS` (the best Spacer configuration, z3 5.3.3) when it accepts them (`accepts_options`: an older
+  z3 stops on an unknown parameter), else runs it without them. `--smt2 DIR` writes the systems into DIR (`.` for
+  the current folder; the value is required).
 - Integration tests call the `z3`/`eld` binaries and are skipped when they are not found. Solver binaries are shipped
   under `tests/integration/solvers/` (z3, eld, golem; `config.SOLVERS_DIR`); a local `./z3` at the repository root is
-  git-ignored. The CLI takes `--solvers-dir` and falls back to `PATH`. `PortfolioSolver` writes the system to a temporary file and races golem,
-  z3 and eldarica on it (first sat/unsat wins, the others' process groups are killed); golem has no timeout flag, so
-  it is killed when the timeout expires.
+  git-ignored. The solver classes (`Z3Solver`, `EldaricaSolver`, `GolemSolver`, `PortfolioSolver`) are only used by
+  the tests; a `ProcessSolver` takes `solvers_dir` or an exact `binary`. `PortfolioSolver` writes the system to a
+  temporary file and races golem, z3 and eldarica on it (first sat/unsat wins, the others' process groups are
+  killed); golem has no timeout flag, so it is killed when the timeout expires.
 - pysmt hash-conses the terms in the formula manager of its current environment (identity equality), so several
   systems can be built in one process without resetting it. A symbol name has one type in an environment (pysmt raises
   on a redefinition with another type). `tests/reset_env.py::reset_env()` (test helper, with `snapshot`/`restore` on
@@ -131,50 +137,13 @@ uv run treehornx verify FILE.c --pre bst --post bst --check-sat         # also c
      `label.rename`; nil for a non-input child) and, at a root, ψ_F (or `accept_empty` for an empty input);
      consistency `pre_s<j> = child's pre_n`. Without `--pre` the phase is not applied (every input accepted).
    - The must analysis of equalities and constants no longer runs on the tree: it runs on the clauses of
-     `analysis/commons/clause.py` (`MustEqConstEngine`, see Repository notes). `--eq-prop`/`--const-prop` are accepted
-     and ignored.
-   - `domain_phase` (`--domain-prop L`, `--domain-solver NAME`) → `RefinedConstrTLab(label, refinements)`:
-     `MustDomainEngine`, whose fact is a tuple of domains (`abstract_interpretation/domains.py`: `AbstractIntDomain`,
-     a set of at most 3 values, then an interval whose bounds move at most 3 times before they are dropped;
-     `AbstractBoolDomain`), one per argument position. The domains come from a pysmt `Solver`
-     (`smt_domains.py::enumerate_domains`): a first model, then a greedy phase (block `not(Or(domain(x)))`, every
-     symbol outside its domain) and a precise phase (block `not(And(domain(x)))`), each until unsat. `label_facts`,
-     `up`/`down` (constraints of the other node, consistency and the known domains) and `meet` (per position, one
-     symbol) enumerate; `join` joins with widening. A recomputed result is joined with the old one, so the worklist
-     terminates. `RefinedConstrTLab` keeps the arguments and adds the domains that are not top to `constraints`.
-     The CLI runs this phase bottom-up only (`--domain-prop 1`): the top-down pass doubles the solver queries.
-     It runs with `MustEngine.prune`: `outputs()` keeps only `feasible()`, so the states with a `BOTTOM` result
-     (unsat constraints in every derivation), the edges whose `up` is `BOTTOM` and what no longer composes a finite
-     tree from a root leave the system (eq and const do not prune).
-     `--domain-diff` (`MustDomainEngine.differences`) adds the differences `x - y` of the pairs of Int arguments that
-     occur in one atom of the label's constraints (`differences.py::difference_pairs`, quantified symbols stand for
-     the argument they equal; plain `s = t` atoms skipped) to the terms of the label (`MustDomainEngine.terms`): the
-     facts are one domain per term, and `RefinedConstrTLab` adds e.g. `0 <= x - y <= 1`.
-     `smt_solvers.py::make_smt_solver` gives the solver (`SmtSolver` protocol): `yices` (default) is the native Yices
-     API (`yices_solver.py::YicesSolver`, SRI's `yices` 1.1.5 ctypes bindings, pysmt terms translated to Yices terms),
-     loaded from `YICES_LIB` or `scripts/solvers/linux/x86-64/lib/libyices.so.2.6.4` (git-ignored; the 2.7.0 release
-     needs libcudd); else a pysmt solver by name, else an SMT-LIB2 binary through `LineSmtLibSolver`.
-   - `offset_phase` (`--offset-prop L`, after const) → `OffsetConstrTLab(label, offsets)`: `MustOffsetEngine`,
-     whose fact is a set of triples `(i, r, c)`: `x_i = x_r + c` (Int) or `x_r xor c` (Bool), `r` the smallest
-     position of the class or `ZERO_POS` for a constant. The facts of one alternative come from a cube of `dbm.dnf`,
-     which evaluates the `ite`/`+` of the constraints (so the black heights of a base case are constants);
-     `join_two` keeps a relation when every alternative has the same difference (`x=0, y=0` and `x=1, y=1` give
-     `x = y`; `x=0, y=1` and `x=2, y=3` give `y = x + 1`). `up`/`down` combine each alternative of the label with the
-     other node's facts and the consistency constraints. `OffsetConstrTLab` removes the related arguments and
-     substitutes `root + c`; it runs with `prune`.
-   - `dbm_phase` (`--dbm-prop L`, before the domain phase) → `RefinedConstrTLab`: `MustDBMEngine`, whose fact is a
-     set of at most `width` (8) abstract cubes on the argument positions (`dbm.py::AbsCube`: bounds `x_i - x_j <= c`
-     clamped to `[-bound, bound]`, position `ZERO_POS` for 0, and Bool values). `dbm.py::dnf` gives the cubes of
-     formulas: Int classes `x = rep + offset` (weighted union-find, `ZERO` for the constants), a closed sparse DBM
-     between the representatives, Bool classes with parity; Int `ite` and `!=` give case splits, a non-difference
-     atom is split on a node with at most 3 values, else dropped. `label_facts` is the DNF of the constraints,
-     `up`/`down` the DNF of the consistency constraints with one cube of each side; `cap` joins the cubes with the
-     same Bool values, then all. It runs with `prune`; `apply` adds the disjunction of the cubes (`to_formula`).
-   - `--error-check` (`error_check.py::check_errors`, after the phases): a label may raise the error when its
-     constraints and its error are satisfiable (solver of `--domain-solver`), an edge likewise; the roots that cannot
-     reach a raising label or edge are removed (their query cannot fire).
-   `main.py` applies no phase: lift (builder with `pre` for `--pre`, `not_post` for `--post`), then `--split`, then
-   `CHCSystem.from_tree`.
+     `analysis/commons/clause.py` (`MustEqConstEngine`, see Repository notes), with `--prop`.
+   `main.py` no longer builds the ConstrTLab tree nor calls `CHCSystem.from_tree` (the tests of `config.py` still
+   do): `run_check` splits the TLab tree (`--split`), then for each part, in its own pysmt environment
+   (`fresh_pysmt_env`, push/pop), builds an `AnalysisContext` (pre for `--pre`, A¬post for `--post`, the error
+   functions of the check; `verify` takes the automata as factories `PRE[name]`/`POST[name]` so that they are built
+   in that environment), the clauses `clauses_from_tree`, `MustEqConstEngine(..., backward=prop == 2).outputs()`
+   when `--prop` > 0, and `CHCSystem` of their formulas (`main.clause_system`).
 5. **Bottom-up run (the whole system)** — `analysis/chc/pre/runner.py::BotUpAutomataRunner` (over `ConstrTLab`)
    attaches a predicate `<name><id>` to every label; **its arguments are exactly `label.args(role)` plus the error
    flag `e`**, and nothing rewrites the clauses afterwards (no clause cleaning). Clauses carry `label.constraints`
@@ -237,9 +206,11 @@ uv run treehornx verify FILE.c --pre bst --post bst --check-sat         # also c
 
 `feature_flags.py::FeatureFlags` changes the size/shape of the systems, not their meaning: `split` (`--split L`,
 `SymbolicTree.split` before building each system: 1 one system per maximal body, 2 per body, 3 per root; solved one
-by one, sat iff all sat, `--smt2` writes `<function>_<check>_split<L>/` with an `index.csv`), `prune_pairs`
-(`--prune-pairs`, yices2 on the Lab pairs, `Lab/prune.py`), `eq_prop` (`--eq-prop L`) and `const_prop`
-(`--const-prop L`), `domain_prop` (`--domain-prop 0|1`), `domain_solver` and `domain_diff`, the phases of step 4. There is no clause cleaning (`--clean-clause` was removed).
+by one, sat iff all sat, `--smt2 DIR` writes `DIR/<function>_<check>_split<L>/` with an `index.csv`), `prune_pairs`
+(`--prune-pairs`, yices2 on the Lab pairs, `Lab/prune.py`; ignored by the current pipeline) and `prop` (`--prop L`:
+`MustEqConstEngine` on the clauses, 0 none, 1 forward, 2 forward and backward; default 0). There is no clause
+cleaning (`--clean-clause` was removed) and no `--late-constraints`: the clause encoding puts the constraints of a node
+on its complete predicate only.
 
 Conventions: positions inside a label are **1-based** like the paper (`sigma[1]` is the first frame,
 `sigma[len(sigma)]` the top one); `σ`/`τ` naming follows the paper (σ sends the lace, τ receives the new frame). Child
@@ -312,7 +283,7 @@ everything. The implementation follows the paper's "Efficient Implementation" fu
   (`ConstrTLab`, `symbol_generator`), `constraints`, `engines` (the generic symbolic engine and tree) and
   `abstract_interpretation`. The terms are pysmt formulas (no in-house term package).
 - `analysis/commons/clause.py` is the new encoding (predicates (TLab, slot), `Predicate`, `Clause`, `clauses_from_tree`,
-  `AnalysisContext`); it is not wired into `main.py` yet. The arguments of a predicate are pre, lab, post, then the
+  `AnalysisContext`); `main.py` builds its systems with it (step 4). The arguments of a predicate are pre, lab, post, then the
   error flag e (e last: ~6% less z3 work on rb than e after pre). `Predicate` and `Clause` take `classes` (sets of equal
   symbols) and `constants`: the symbols, the quantified ones included, are replaced by their representative
   (`eq_const.py::representatives`: first argument, else first by name) or constant, the replaced arguments leave the

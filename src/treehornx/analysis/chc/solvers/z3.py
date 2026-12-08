@@ -12,9 +12,11 @@ class Z3Solver(ProcessSolver):
 
     NAME = "z3"
 
-    def __init__(self, solvers_dir: Path | None = None, options: Sequence[str] = ()) -> None:
+    def __init__(
+        self, solvers_dir: Path | None = None, options: Sequence[str] = (), binary: Path | None = None
+    ) -> None:
         """`options` are extra z3 parameters, e.g. `fp.spacer.global=true`, put on the command line."""
-        super().__init__(solvers_dir)
+        super().__init__(solvers_dir, binary)
         self.options = tuple(options)
 
     @property

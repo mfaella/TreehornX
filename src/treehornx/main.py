@@ -1,33 +1,29 @@
 """TreehornX CLI."""
 
+import contextlib
 import csv
+import functools
 import json
 import math
 import resource
 import shutil
+import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Annotated, Callable, Literal, TypeAlias, cast
+from typing import Annotated, Callable, Iterator, Literal, Sequence, TypeAlias, cast
 
 import typer
 from humanfriendly import format_timespan
+from pysmt import environment
 from pysmt.typing import _FunctionType  # pyright: ignore[reportPrivateUsage]
 
 from treehornx import ir
-from treehornx.analysis.chc.solvers import (
-    CHCSolver,
-    EldaricaSolver,
-    GolemSolver,
-    PortfolioSolver,
-    SolverError,
-    Status,
-    Z3Solver,
-)
+from treehornx.analysis.abstract_interpretation.MustEqConstEngine import MustEqConstEngine
+from treehornx.analysis.chc.solvers import CHCSolver, SolverError, Status, Z3Solver
 from treehornx.analysis.chc.system import CHCSystem, predicates
-from treehornx.analysis.commons.ConstrTLab import ConstrTLab
-from treehornx.analysis.constraints.ConstraintsBuilder import ConstraintsBuilder
+from treehornx.analysis.commons.clause import AnalysisContext, clauses_from_tree
 from treehornx.analysis.constraints.errors import (
     memory_label_error,
     post_label_error,
@@ -197,17 +193,40 @@ EXIT_CODES: dict[str, ExitCode] = {"ERR": ExitCode.E, "OOM": ExitCode.M, "LABEL_
 """The memory checks: one system per exit status reached by the enumeration."""
 
 
-SOLVERS: dict[str, Callable[[Path | None], CHCSolver]] = {
-    "z3": Z3Solver,
-    "eldarica": EldaricaSolver,
-    "golem": GolemSolver,
-    "portfolio": PortfolioSolver,
-}
+BEST_Z3_OPTIONS = (
+    "fp.spacer.global=true",
+    "fp.spacer.max_num_contexts=50",
+    "fp.spacer.native_mbp=false",
+    "fp.spacer.gg.concretize=false",
+    "fp.spacer.eq_prop=false",
+)
+"""The best Spacer configuration, found with z3 5.3.3."""
 
 
-def make_solver(solvers: list[str], solvers_dir: Path | None) -> CHCSolver:
-    """The first of the chosen solvers, z3 when none is chosen."""
-    return SOLVERS[solvers[0] if solvers else "z3"](solvers_dir)
+def accepts_options(binary: Path, options: Sequence[str]) -> bool:
+    """Whether the z3 `binary` runs with `options`: an older z3 stops on the parameters it does not know."""
+    try:
+        proc = subprocess.run(
+            [str(binary), *options, "-in"],
+            input="(set-logic HORN)\n(check-sat)\n",
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0 and "unknown parameter" not in proc.stdout + proc.stderr
+
+
+def make_solver(z3: Path | None) -> Z3Solver:
+    """z3 at the path `z3`, else the z3 on PATH, with `BEST_Z3_OPTIONS` when it accepts them."""
+    binary = Z3Solver(binary=z3).binary
+    if accepts_options(binary, BEST_Z3_OPTIONS):
+        info(f"Using {binary} with the options {' '.join(BEST_Z3_OPTIONS)}.")
+        return Z3Solver(options=BEST_Z3_OPTIONS, binary=binary)
+    warning(f"{binary} does not accept the options {' '.join(BEST_Z3_OPTIONS)} (z3 5.3.3), it runs without them.")
+    return Z3Solver(binary=binary)
 
 
 def check_sat(solver: CHCSolver, system: CHCSystem, timeout: int | None) -> Status:
@@ -225,9 +244,7 @@ def display_option_messages(
     m: int | None,
     c: int | None,
     partial_correctness: bool,
-    check_sat: bool,
     interactive_check_sat: bool,
-    solvers: list[str],
     dependency_graphs: bool,
 ) -> None:
     if function_name is None:
@@ -240,12 +257,8 @@ def display_option_messages(
         info(f"No value specified for m, using default value of {DEFAULT_M}.")
     if c is not None or partial_correctness:
         critical("-c and --partial-correctness are not supported by the current encoding, they are ignored.")
-    if check_sat and not solvers:
-        info("Using z3 by default.")
     if interactive_check_sat:
         critical("--interactive-check-sat not supported, it is ignored.")
-    if len(solvers) > 1:
-        warning(f"Multiple solvers specified, using {solvers[0]}.")
     if dependency_graphs:
         critical("dependency graphs are not supported by the current encoding, they are ignored.")
 
@@ -335,24 +348,28 @@ def verify(
     function: ir.Function,
     n: int,
     m: int,
-    pre_ctx: SDTAContext | None,
-    smt2: bool,
+    pre: Callable[[], SDTAContext] | None,
+    smt2: Path | None,
     print_chc: bool,
     solver: CHCSolver | None,
     timeout: int | None,
     flags: FeatureFlags,
     tree_shape: bool = False,
-    post_ctx: SDTAContext | None = None,
+    post: Callable[[], SDTAContext] | None = None,
 ) -> Stats:
-    """Enumerates the labels, reports the exit statuses that are trivially unreachable and builds, dumps, prints
-    and solves the CHC systems of the others. With `tree_shape` or `post_ctx`, memory safety is assumed: the memory
-    systems are not built and the runs ending in ERR, OOM or label overflow are dropped; `tree_shape` builds the
-    system checking that the output heap is a tree and `post_ctx` (a negated postcondition) the system checking that
-    no output tree is accepted by it. Every system is on the inputs accepted by `pre_ctx`."""
+    """Enumerates the labels, reports the exit statuses that are trivially unreachable and builds, dumps (into the
+    folder `smt2`), prints and solves the CHC systems of the others. With `tree_shape` or `post`, memory safety is
+    assumed: the memory systems are not built and the runs ending in ERR, OOM or label overflow are dropped;
+    `tree_shape` builds the system checking that the output heap is a tree and `post` (a negated postcondition) the
+    system checking that no output tree is accepted by it. Every system is on the inputs accepted by `pre`.
+
+    `pre` and `post` build the automata: every system is built in its own pysmt environment (`fresh_pysmt_env`), so
+    its terms are built again in it."""
     env = Env(function, len(function.node.pointer_fields), m, n)
     stats = Stats()
-    if flags.eq_prop or flags.const_prop:
-        warning("--eq-prop and --const-prop are not available in the current pipeline, they are ignored.")
+
+    def pre_ctx() -> SDTAContext | None:
+        return None if pre is None else pre()
 
     lab_tree, stats.generation_elapsed_time = progress("Generating labels", lambda: LabEngine(env).finals())
     stats.record_memory("labels")
@@ -364,17 +381,19 @@ def verify(
     reached = {label_exit(label.lab, env) for label in lab_tree.labels}
     report_exit_codes(reached, stats)
 
-    if not (smt2 or print_chc or solver):
+    if not (smt2 is not None or print_chc or solver):
         return stats
 
-    def run(check: str, tree: SymbolicTree[TLab], builder: ConstraintsBuilder) -> None:
-        run_check(function, check, tree, builder, smt2, print_chc, solver, timeout, flags, stats)
+    def run(check: str, tree: SymbolicTree[TLab], make_context: Callable[[], AnalysisContext]) -> None:
+        run_check(function, check, tree, make_context, smt2, print_chc, solver, timeout, flags, stats)
 
-    if not (tree_shape or post_ctx):
+    def memory_context(code: ExitCode) -> AnalysisContext:
+        return AnalysisContext(env, pre=pre_ctx(), label_error=memory_label_error([code], env))
+
+    if not (tree_shape or post):
         for name, code in EXIT_CODES.items():
             if code in reached:
-                builder = ConstraintsBuilder(pre=pre_ctx, env=env, label_error=memory_label_error([code], env))
-                run(name, lab_tree, builder)
+                run(name, lab_tree, functools.partial(memory_context, code))
         return stats
 
     info(
@@ -397,20 +416,22 @@ def verify(
     )
 
     if tree_shape:
-        builder = ConstraintsBuilder(
-            pre=pre_ctx,
-            env=env,
-            label_error=shape_label_error(engine),
-            edge_error=shape_edge_error(engine),
-        )
-        run(TREE_SHAPE, shape_tree, builder)
 
-    if post_ctx is not None:
+        def shape_context() -> AnalysisContext:
+            return AnalysisContext(
+                env, pre=pre_ctx(), label_error=shape_label_error(engine), edge_error=shape_edge_error(engine)
+            )
+
+        run(TREE_SHAPE, shape_tree, shape_context)
+
+    if post is not None:
         info("The postcondition check assumes that the function is memory safe and that the output heap is a tree.")
-        builder = ConstraintsBuilder(
-            pre=pre_ctx, post=post_ctx, env=env, label_error=post_label_error(engine, post_ctx)
-        )
-        run(POST_CHECK, shape_tree, builder)
+
+        def post_context() -> AnalysisContext:
+            post_ctx = post()
+            return AnalysisContext(env, pre=pre_ctx(), post=post_ctx, label_error=post_label_error(engine, post_ctx))
+
+        run(POST_CHECK, shape_tree, post_context)
 
     return stats
 
@@ -485,12 +506,44 @@ def write_index(folder: Path, rows: list[list[object]], check: str) -> None:
     console.print(f"Index of the CHC systems for {check} written: {folder / 'index.csv'}.")
 
 
+PROP_BACKWARD = 2
+"""`--prop` level of the forward and backward must analysis."""
+
+
+@contextlib.contextmanager
+def fresh_pysmt_env() -> Iterator[None]:
+    """A new pysmt environment for one system: the predicates `THX<tlab id>_<slot>` of two systems (two checks, two
+    parts of a split, or after the must analysis) can have the same name with other argument types, and a name has
+    one type in an environment."""
+    environment.push_env()
+    try:
+        yield
+    finally:
+        environment.pop_env()
+
+
+def clause_system(part: SymbolicTree[TLab], context: AnalysisContext, prop: int) -> CHCSystem:
+    """The clauses of `part` (`clauses_from_tree`), after the must analysis of equalities and constants when `prop`
+    is 1 (forward) or 2 (forward and backward)."""
+    clauses = list(clauses_from_tree(part, context))
+    if prop:
+        clauses = MustEqConstEngine(clauses, backward=prop == PROP_BACKWARD).outputs()
+    formulas = [c.to_formula() for c in clauses]
+    used = {p.symbol_name(): p for c in formulas for p in predicates(c)}
+    return CHCSystem(predicates=list(used.values()), clauses=formulas)
+
+
 def build_system(
-    part: SymbolicTree[ConstrTLab], name: str, flags: FeatureFlags, stats: Stats, check: str
+    part: SymbolicTree[TLab],
+    make_context: Callable[[], AnalysisContext],
+    name: str,
+    flags: FeatureFlags,
+    stats: Stats,
+    check: str,
 ) -> tuple[CHCSystem, tuple[int, int, int]]:
     """The CHC system of `part` and its counts (`system_counts`)."""
     system, elapsed = progress(
-        f"Creating the CHC system {name}", lambda: CHCSystem.from_tree(part, flags.late_constraints)
+        f"Creating the CHC system {name}", lambda: clause_system(part, make_context(), flags.prop)
     )
     stats.system_creation_elapsed_time[check] += elapsed
     counts = system_counts(system)
@@ -521,29 +574,30 @@ def run_check(
     function: ir.Function,
     check: str,
     tree: SymbolicTree[TLab],
-    builder: ConstraintsBuilder,
-    smt2: bool,
+    make_context: Callable[[], AnalysisContext],
+    smt2: Path | None,
     print_chc: bool,
     solver: CHCSolver | None,
     timeout: int | None,
     flags: FeatureFlags,
     stats: Stats,
 ) -> None:
-    """Lifts `tree` to `ConstrTLab` with `builder`, then builds, dumps, prints and solves the system
-    of `check` (`CHCSystem.from_tree`).
+    """Builds, dumps, prints and solves the system of `check`: the clauses of `tree` (`clauses_from_tree`) with the
+    context that `make_context` builds, after the must analysis of `flags.prop`.
 
-    With `flags.split` > 0 the tree is split first (`SymbolicTree.split`) and each part gets its own system: `smt2`
-    writes them into `<function>_<check>_split<N>/` with an `index.csv`, and the check is sat iff every system is sat
-    (solving stops at the first unsat one; `timeout` is the budget of all the systems together)."""
-    lifted = tree.map(lambda _, label: ConstrTLab(label, builder))
-
+    With `flags.split` > 0 the tree is split first (`SymbolicTree.split`) and each part gets its own system: they are
+    written into `<smt2>/<function>_<check>_split<N>/` with an `index.csv`, and the check is sat iff every system is
+    sat (solving stops at the first unsat one; `timeout` is the budget of all the systems together). Each system is
+    built, written and solved in its own pysmt environment (`fresh_pysmt_env`)."""
     if flags.split == NO_SPLIT:
-        parts = [lifted]
+        parts = [tree]
     else:
-        parts, elapsed = progress(f"Splitting {check}", lambda: ordered(lifted.split(flags.split), lifted))
-        console.print(f"{check} split in {format_timespan(elapsed)}: {len(lifted.roots)} roots, {len(parts)} systems.")
-    root_index = {root: i for i, root in enumerate(lifted.roots)}
-    folder = Path(f"{function.name}_{check}_split{flags.split}") if smt2 and flags.split != NO_SPLIT else None
+        parts, elapsed = progress(f"Splitting {check}", lambda: ordered(tree.split(flags.split), tree))
+        console.print(f"{check} split in {format_timespan(elapsed)}: {len(tree.roots)} roots, {len(parts)} systems.")
+    root_index = {root: i for i, root in enumerate(tree.roots)}
+    folder = None
+    if smt2 is not None and flags.split != NO_SPLIT:
+        folder = smt2 / f"{function.name}_{check}_split{flags.split}"
     stats.start_check(check, len(parts))
 
     deadline = None if timeout is None else time.monotonic() + timeout
@@ -551,22 +605,23 @@ def run_check(
     rows: list[list[object]] = []
     for g, part in enumerate(parts):
         name = check if len(parts) == 1 and flags.split == NO_SPLIT else f"{check} {g + 1}/{len(parts)}"
-        system, counts = build_system(part, name, flags, stats, check)
+        with fresh_pysmt_env():
+            system, counts = build_system(part, make_context, name, flags, stats, check)
 
-        if smt2 or print_chc:
-            path = None
-            if smt2:
-                file_name = f"{function.name}_{check}" + ("" if folder is None else f"_group{g:03d}") + ".smt2"
-                path = Path(file_name) if folder is None else folder / file_name
-            dump_system(system, path, print_chc, check, name, stats)
-            if path is not None and folder is not None:
-                roots = " ".join(map(str, sorted(root_index[root] for root in part.roots)))
-                body = len(part.labels - part.roots)
-                rows.append([g, path.name, roots, body, len(part.edges), *counts])
+            if smt2 is not None or print_chc:
+                path = None
+                if smt2 is not None:
+                    file_name = f"{function.name}_{check}" + ("" if folder is None else f"_group{g:03d}") + ".smt2"
+                    path = smt2 / file_name if folder is None else folder / file_name
+                dump_system(system, path, print_chc, check, name, stats)
+                if path is not None and folder is not None:
+                    roots = " ".join(map(str, sorted(root_index[root] for root in part.roots)))
+                    body = len(part.labels - part.roots)
+                    rows.append([g, path.name, roots, body, len(part.edges), *counts])
 
-        if solver is None:
-            continue
-        status = solve_system(solver, system, deadline, check, name, stats)
+            if solver is None:
+                continue
+            status = solve_system(solver, system, deadline, check, name, stats)
         if status is None:
             result = Status.UNKNOWN
             break
@@ -605,20 +660,28 @@ def verify_cmd(
     m: Annotated[int | None, typer.Option("-m", help="maximum number of nodes allocated by the function")] = None,
     c: Annotated[int | None, typer.Option("-c", help="not supported")] = None,
     partial_correctness: Annotated[bool, typer.Option("--partial-correctness", help="not supported")] = False,
-    smt2: Annotated[bool, typer.Option("--smt2", help="dump the CHC systems as SMT-LIB2 scripts")] = False,
+    smt2: Annotated[
+        Path | None,
+        typer.Option(
+            "--smt2",
+            file_okay=False,
+            help="write the CHC systems as SMT-LIB2 scripts into this folder ('.' for the current one)",
+        ),
+    ] = None,
     print_chc: Annotated[
         bool, typer.Option("--print-chc", help="print the CHC systems on stdout, every other message goes to stderr")
     ] = False,
-    check_sat_flag: Annotated[bool, typer.Option("--check-sat", help="solve the CHC systems")] = False,
+    check_sat_flag: Annotated[bool, typer.Option("--check-sat/--no-check-sat", help="solve the CHC systems")] = True,
     interactive_check_sat: Annotated[bool, typer.Option("--interactive-check-sat", help="not supported")] = False,
-    z3: Annotated[bool, typer.Option("--z3")] = False,
-    eldarica: Annotated[bool, typer.Option("--eldarica")] = False,
-    golem: Annotated[bool, typer.Option("--golem")] = False,
-    portfolio: Annotated[
-        bool, typer.Option("--portfolio", help="run golem, z3 and eldarica at the same time, the first answer wins")
-    ] = False,
-    solvers_dir: Annotated[
-        Path | None, typer.Option("--solvers-dir", help="directory of the solver binaries, PATH by default")
+    z3: Annotated[
+        Path | None,
+        typer.Option(
+            "--z3",
+            exists=True,
+            dir_okay=False,
+            resolve_path=True,
+            help="the z3 binary, the z3 on PATH by default; it runs with the best Spacer options when it accepts them",
+        ),
     ] = None,
     timeout: Annotated[int | None, typer.Option("--timeout", help="solver timeout in seconds")] = None,
     full_dep_graph: Annotated[bool, typer.Option("--fdg", "--full-dep-graph", help="not supported")] = False,
@@ -660,45 +723,27 @@ def verify_cmd(
             help="split every system on the final labels before building it: 0 no split, 1 one system per maximal "
             "body (the roots whose body is included in another are collapsed into the smallest maximal one), "
             "2 one system per body (roots with the same derivations), 3 one system per root (query); "
-            "--smt2 writes the systems into <function>_<check>_split<N>/",
+            "--smt2 writes the systems into <smt2>/<function>_<check>_split<N>/",
         ),
     ] = 0,
-    eq_prop_level: Annotated[
+    prop: Annotated[
         int,
         typer.Option(
-            "--eq-prop",
+            "--prop",
             min=0,
             max=2,
-            help="equality must analysis (not available in the current pipeline, ignored)",
+            help="must analysis of equalities and constants on the clauses: 0 none, 1 forward, 2 forward and backward",
         ),
     ] = 0,
-    const_prop_level: Annotated[
-        int,
-        typer.Option(
-            "--const-prop",
-            min=0,
-            max=2,
-            help="constant propagation (not available in the current pipeline, ignored)",
-        ),
-    ] = 0,
-    late_constraints: Annotated[
-        bool,
-        typer.Option(
-            "--late-constraints",
-            help="put the constraints of a node with children in the clauses that collect its last child",
-        ),
-    ] = False,
     prune_pairs: Annotated[
         bool,
         typer.Option(
             "--prune-pairs",
             help="with --tree-shape or --post, remove the Lab pairs whose data constraints are unsatisfiable "
-            "(checked with yices-smt2, found in --solvers-dir or on PATH) before the tainting",
+            "(not available in the current pipeline, ignored)",
         ),
     ] = False,
 ) -> None:
-    solver_flags = {"z3": z3, "eldarica": eldarica, "golem": golem, "portfolio": portfolio}
-    solvers = [name for name, chosen in solver_flags.items() if chosen]
     display_option_messages(
         function_name,
         root_name,
@@ -706,9 +751,7 @@ def verify_cmd(
         m,
         c,
         partial_correctness,
-        check_sat_flag,
         interactive_check_sat,
-        solvers,
         full_dep_graph or compressed_dep_graph or internal_dependency_graph,
     )
     root_name = root_name or DEFAULT_ROOT
@@ -727,28 +770,22 @@ def verify_cmd(
         info(f"Parent field: {parent}, nil in every input node and not a child for the automata.")
 
     try:
-        solver = make_solver(solvers, solvers_dir) if check_sat_flag else None
+        solver = make_solver(z3) if check_sat_flag else None
     except SolverError as e:
-        error(str(e))
+        error(f"{e}; give its path with --z3, or use --no-check-sat.")
         raise typer.Exit(1) from e
     stats = verify(
         function,
         n or DEFAULT_N,
         m or DEFAULT_M,
-        PRE[pre]() if pre else None,
+        PRE[pre] if pre else None,
         smt2,
         print_chc,
         solver,
         timeout,
-        FeatureFlags(
-            split=split,
-            prune_pairs=prune_pairs,
-            eq_prop=eq_prop_level,
-            const_prop=const_prop_level,
-            late_constraints=late_constraints,
-        ),
+        FeatureFlags(split=split, prune_pairs=prune_pairs, prop=prop),
         tree_shape,
-        POST[post]() if post else None,
+        POST[post] if post else None,
     )
     dump_stats(function, stats, produce_csv, produce_json)
 

@@ -34,6 +34,7 @@ from treehornx.enum_models.LabEngine import LabEngine
 from treehornx.enum_models.TaintingEngine import TaintingEngine
 from treehornx.feature_flags import FeatureFlags
 from treehornx.main import (
+    BEST_Z3_OPTIONS,
     DEFAULT_N,
     POST,
     PRE,
@@ -51,15 +52,6 @@ SOLVERS_DIR = Path(__file__).parent / "solvers"
 
 REPO_ROOT = Path(__file__).parents[2]
 """The directory of the z3 5.3.3 binary of `z3_best` (untracked, ignored by git)."""
-
-BEST_Z3_OPTIONS = (
-    "fp.spacer.global=true",
-    "fp.spacer.max_num_contexts=50",
-    "fp.spacer.native_mbp=false",
-    "fp.spacer.gg.concretize=false",
-    "fp.spacer.eq_prop=false",
-)
-"""The best z3 configuration of `PROPOSALS_REPORT.md` (Z1), with z3 5.3.3."""
 
 SolverName: TypeAlias = Literal["z3", "z3_best", "eldarica", "golem", "portfolio"]
 

@@ -46,8 +46,9 @@ class ProcessSolver(CHCSolver):
     OWN_TIMEOUT: ClassVar[bool] = True
     """Whether the solver stops by itself after the timeout given on its command line, otherwise it is killed then."""
 
-    def __init__(self, solvers_dir: Path | None = None) -> None:
-        self.binary = resolve_binary(self.NAME, solvers_dir)
+    def __init__(self, solvers_dir: Path | None = None, binary: Path | None = None) -> None:
+        """`binary` is the executable to run; without it, `NAME` is looked up in `solvers_dir`, then on PATH."""
+        self.binary = binary.absolute() if binary is not None else resolve_binary(self.NAME, solvers_dir)
 
     @property
     def label(self) -> str:
