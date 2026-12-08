@@ -57,6 +57,8 @@ uv run treehornx verify FILE.c --pre bst --post bst --check-sat         # also c
 - Must-analysis tests: `tests/unit/analysis/abstract_interpretation/test_eq_const.py` (facts, `PositionFacts` and its
   canonical form, join, `with_positions`, `representatives`, `UnionFind`), `test_must_eq_const.py` (the engine on the clauses of a program: fewer arguments, no replaced
   symbol, no `x = x`, forward and backward fixpoints, backward removes more arguments), `tests/integration/test_eq_const_clauses.py` (z3 verdicts after the analysis).
+- Predicate merging tests: `tests/unit/analysis/transform/test_merge.py` (coarsest partition on a hand-built system,
+  merged system of a program after the eq/const analysis: fewer predicates, every premise keeps its clauses).
 - ConstrTLab tests: `tests/unit/analysis/chc/test_constr_tlab.py` (printed predicates take exactly `args`, the
   symbols removed by the phases leave the clauses, the phases compose in both orders).
 
@@ -334,6 +336,17 @@ everything. The implementation follows the paper's "Efficient Implementation" fu
   the whole mapping at each call, so `Clause` looks up symbol arguments in the mapping and
   `commons.substituted_conjuncts` substitutes all the constraints in one conjunction; `Predicate.arguments(role)` is
   cached.
+- `analysis/transform/` holds transformations that keep the satisfiability, on `horn.py::HornClause` (head
+  application or None, premises, constraints; `HornClause.of(Clause)`, `to_formula()`), which does not know the TLabs.
+  `merge.py::merge_predicates` merges the cp-equivalent predicates (arXiv:1608.02807, Sec. 4.3, Theorem 4.1): the
+  coarsest partition is refined from the argument types by (classes of the premises, body id) of each clause; the body
+  id (`SyntacticBodies`) is equality of the head/premise arguments and the set of constraints after renaming the
+  symbols by first occurrence. The clauses of the non-representatives are removed and the premises renamed. It runs
+  after `MustEqConstEngine(...).outputs()` (`[HornClause.of(c) for c in ...]`) and is not wired into `main.py`.
+  Split 1, z3: rb insert pre/post rb 7801 → 5580 predicates, ~1 s; AVL insert bal 4702 → 2709, 42/42 sat (41/42
+  without). Tried in the `pred-merge` worktree and not kept: SMT body equivalence (z3 qe/qe-light + Xor check, same
+  partition on rb, 30–300 s), redundant argument filtering, unfolding (no z3 gain), the query-answer transformation
+  (5–8x slower).
 - `notes/predicates.md` (+ `notes/rsc/*.png`) is the reference list of the paper's predicates/formulas the engine
   implements; consult it alongside the PDF when touching a `step_*` method.
 - The entry points are `analysis/chc/Lab/system.py::build_lab` and the `make_system` of `analysis/chc/pre`,
