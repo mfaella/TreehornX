@@ -5,9 +5,10 @@ A predicate is a pair (TLab, slot) (`Predicate`): `slot = j` holds the node afte
 predicate are, in order:
 
 * pre: `pre_s<i>` of the input slots i ≤ j, or `pre_n` of the complete input node;
-* the error flag: `e<j+1>`, or `e<k+m>` of the complete node;
 * lab: the data of the kept frames (`kept_frames`); the first frame gives only its data fields;
-* post: `post_s<i>` of the structural slots i ≤ j, or `post_n` of the complete output node, then the trail states.
+* post: `post_s<i>` of the structural slots i ≤ j, or `post_n` of the complete output node, then the trail states;
+* the error flag: `e<j+1>`, or `e<k+m>` of the complete node. It is last: on the rb post systems this order gives
+  z3 about 6% less work than the flag after pre (rlimit-count at fixed seeds).
 
 The internal constraints of a node (the steps of its label, ψ of the precondition, S1 and S4 of A¬post) are on its
 complete predicate only. A clause (`Clause`) is:
@@ -40,7 +41,7 @@ from treehornx import ir
 from treehornx.analysis.abstract_interpretation.bottom import Bottom
 from treehornx.analysis.abstract_interpretation.eq_const import representatives
 from treehornx.analysis.chc.system import clause
-from treehornx.analysis.commons import non_trivial_conjuncts
+from treehornx.analysis.commons import substituted_conjuncts
 from treehornx.analysis.constraints import symbols as sy
 from treehornx.analysis.constraints.errors import EdgeError, LabelError, States, no_edge_error, no_label_error
 from treehornx.analysis.constraints.sdta.SDTAContext import SDTAContext
@@ -486,22 +487,26 @@ class Predicate:
             yield from ctx.post_trail(key, role).values()
 
     def _raw_arguments(self, role: Role | None) -> Iterator[FNode]:
-        """The arguments before the substitution, in order: the states of the precondition, the error flag, the data
-        of the label, the states of A¬post."""
+        """The arguments before the substitution, in order: the states of the precondition, the data of the label, the
+        states of A¬post, the error flag."""
         yield from self._pre_arguments(role)
-        yield self.flag(role)
         yield from self.context.lab_symbols(self.tlab.lab, role)
         yield from self._post_arguments(role)
+        yield self.flag(role)
 
-    def arguments(self, role: Role | None = None) -> Iterator[FNode]:
-        """The arguments that the substitution keeps (`_raw_arguments` without the replaced symbols)."""
-        mapping = self._substitution
-        if not mapping:
-            yield from self._raw_arguments(role)
-            return
-        for raw, s in zip(self._raw_arguments(None), self._raw_arguments(role)):
-            if raw not in mapping:
-                yield s
+    @cached_property
+    def _arguments_by_role(self) -> dict[Role | None, tuple[FNode, ...]]:
+        return {}
+
+    def arguments(self, role: Role | None = None) -> tuple[FNode, ...]:
+        """The arguments that the substitution keeps (`_raw_arguments` without the replaced symbols), built once for
+        each role."""
+        cache = self._arguments_by_role
+        if role not in cache:
+            mapping = self._substitution
+            raw = zip(self._raw_arguments(None), self._raw_arguments(role))
+            cache[role] = tuple(s for r, s in raw if r not in mapping)
+        return cache[role]
 
     def _raw_constraints(self, role: Role | None) -> Iterator[FNode]:
         if self.collected_slots is not None:
@@ -520,7 +525,7 @@ class Predicate:
         if not mapping:
             yield from self._raw_constraints(role)
             return
-        yield from non_trivial_conjuncts(c.substitute(mapping) for c in self._raw_constraints(role))
+        yield from substituted_conjuncts(self._raw_constraints(role), mapping)
 
     def symbol(self) -> FNode:
         """The predicate, a pysmt function symbol `THX<tlab id>_<slot or c>`."""
@@ -617,10 +622,12 @@ class Clause:
         return representatives(classes, constants, order)
 
     def _substitute(self, terms: list[FNode]) -> list[FNode]:
+        """`terms` after the substitution; a symbol is looked up in the mapping (pysmt checks the whole mapping at
+        each `substitute` call)."""
         mapping = self.substitution
         if isinstance(mapping, Bottom) or not mapping:
             return terms
-        return [t.substitute(mapping) for t in terms]
+        return [mapping.get(t, t) if t.is_symbol() else t.substitute(mapping) for t in terms]
 
     @cached_property
     def _head_terms(self) -> list[FNode]:
@@ -678,7 +685,7 @@ class Clause:
             return [ps.FALSE()]
         if not mapping:
             return list(self._raw_constraints())
-        return non_trivial_conjuncts(c.substitute(mapping) for c in self._raw_constraints())
+        return substituted_conjuncts(self._raw_constraints(), mapping)
 
     def to_formula(self) -> FNode:
         """The Horn clause `body → head` (`FALSE()` for a query)."""

@@ -1,9 +1,11 @@
 """Facts of equalities and constants, and the substitution that applies them.
 
-An `EqConstFacts[V]` holds the equalities between variables (`eqs`, a `networkx.utils.UnionFind`,
-`treehornx.utils.union_find`) and the constants of the variables (`consts`). It is closed: when a variable of a class
-has a constant, every variable of the class has it. The variables are symbols (`FNode`) for the facts of a formula
-(`conjunct_facts`), or the positions of the arguments of a predicate (`at_positions`, `formulas`).
+An `EqConstFacts[V]` holds the equalities between variables (`eqs`, a `treehornx.utils.union_find.UnionFind`) and the
+constants of the variables (`consts`). It is closed: when a variable of a class has a constant, every variable of the
+class has it. Its variables are the symbols of a formula (`conjunct_facts`, `with_positions`).
+
+A `PositionFacts` holds the same facts on the positions of the arguments of a predicate, in a canonical form
+(`reps`, `values`), so that equal facts are equal tuples (`at_positions`, `formulas`, `PositionFacts.join`).
 
 `representatives` turns classes and constants into a substitution: every symbol of a class with a constant becomes
 the constant, every other symbol of a class becomes the representative of the class.
@@ -13,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Generic, Iterable, Sequence, TypeVar, cast
+from typing import Generic, Hashable, Iterable, Sequence, TypeVar, cast
 
 from frozendict import frozendict
 from pysmt import shortcuts as ps
@@ -59,14 +61,6 @@ class EqConstFacts(Generic[V]):
         # the variables in no class are their own root
         closed.update((v, c) for v, c in by_root.items() if v not in eqs.parents)
         return EqConstFacts(frozendict(closed), eqs)
-
-    @staticmethod
-    def join(*facts: EqConstFacts[W]) -> EqConstFacts[W]:
-        """The facts common to all of `facts`: a constant given by all with the same value, the common equalities.
-        The inputs are closed, so the result is closed too."""
-        first, rest = facts[0], facts[1:]
-        consts = {v: c for v, c in first.consts.items() if all(f.consts.get(v) is c for f in rest)}
-        return EqConstFacts(frozendict(consts), uf.meet(*(f.eqs for f in facts)))
 
     @cached_property
     def classes(self) -> frozenset[frozenset[V]]:
@@ -121,40 +115,120 @@ def conjunct_facts(constraints: Iterable[FNode]) -> EqConstFacts[FNode] | Bottom
     return EqConstFacts.make(consts, uf.of(pairs))
 
 
-def at_positions(facts: EqConstFacts[FNode], terms: Sequence[FNode]) -> EqConstFacts[int]:
+@dataclass(frozen=True)
+class PositionFacts:
+    """Facts on the positions 0 .. n-1 of the arguments of a predicate, in canonical form: `reps[i]` is the smallest
+    position of the class of i, `values[i]` the constant of i (the same on its class) or None. Two positions with the
+    same constant are in one class, so equal facts have equal tuples (value equality and hash of the dataclass)."""
+
+    reps: tuple[int, ...]
+    values: tuple[FNode | None, ...]
+
+    @staticmethod
+    def of_keys(keys: Sequence[Hashable | None], values: Sequence[FNode | None]) -> PositionFacts:
+        """The facts where two positions are in one class when they have the same key (None: a class of its own)
+        and the position i has the constant `values[i]` (the same for one key)."""
+        first: dict[Hashable, int] = {}
+        reps = tuple(i if key is None else first.setdefault(key, i) for i, key in enumerate(keys))
+        return PositionFacts(reps, tuple(values))
+
+    @staticmethod
+    def make(n: int, consts: Iterable[tuple[int, FNode]], pairs: Iterable[tuple[int, int]]) -> PositionFacts | Bottom:
+        """The canonical facts of the constants `consts` and the equalities `pairs` on n positions; `BOTTOM` when two
+        constants meet in one class."""
+        eqs = uf.of(pairs)
+        facts = EqConstFacts.make(consts, eqs)
+        if isinstance(facts, Bottom):
+            return BOTTOM
+        values = [facts.consts.get(i) for i in range(n)]
+        keys = [(True, c) if c is not None else (False, uf.root(eqs, i)) for i, c in enumerate(values)]
+        return PositionFacts.of_keys(keys, values)
+
+    @staticmethod
+    def join(*facts: PositionFacts) -> PositionFacts:
+        """The facts common to all of `facts`: two positions in one class in every input, a constant given by every
+        input."""
+        first = facts[0]
+        values = [v if all(f.values[i] is v for f in facts) else None for i, v in enumerate(first.values)]
+        keys = [tuple(f.reps[i] for f in facts) for i in range(len(first.reps))]
+        return PositionFacts.of_keys(keys, values)
+
+    @property
+    def classes(self) -> frozenset[frozenset[int]]:
+        """The classes with at least two positions."""
+        groups: dict[int, set[int]] = {}
+        for i, r in enumerate(self.reps):
+            groups.setdefault(r, set()).add(i)
+        return frozenset(frozenset(g) for g in groups.values() if len(g) > 1)
+
+    @property
+    def consts(self) -> dict[int, FNode]:
+        """position → its constant."""
+        return {i: v for i, v in enumerate(self.values) if v is not None}
+
+
+def at_positions(facts: EqConstFacts[FNode], terms: Sequence[FNode]) -> PositionFacts:
     """The facts of `facts` on the positions of `terms`: the position i has the constant of `terms[i]` (a constant,
     or a symbol with a constant); two positions are in one class when their terms are in one class or have the same
     constant. A compound term gives no fact."""
-    consts: list[tuple[int, FNode]] = []
-    pairs: list[tuple[int, int]] = []
-    first: dict[tuple[bool, FNode], int] = {}
-    for i, t in enumerate(terms):
+    values: list[FNode | None] = []
+    keys: list[Hashable | None] = []
+    for t in terms:
         if t.is_constant():
-            key = (True, t)
+            c: FNode | None = t
         elif t.is_symbol():
             c = facts.consts.get(t)
-            key = (True, c) if c is not None else (False, uf.root(facts.eqs, t))
         else:
+            values.append(None)
+            keys.append(None)
             continue
-        if key[0]:
-            consts.append((i, key[1]))
-        if key in first:
-            pairs.append((first[key], i))
-        else:
-            first[key] = i
-    result = EqConstFacts.make(consts, uf.of(pairs))
-    assert not isinstance(result, Bottom), "one constant per class"
-    return result
+        values.append(c)
+        keys.append((True, c) if c is not None else (False, uf.root(facts.eqs, t)))
+    return PositionFacts.of_keys(keys, values)
 
 
-def formulas(facts: EqConstFacts[int], terms: Sequence[FNode]) -> list[FNode]:
-    """The facts on positions as formulas on `terms` (`terms[i]` at the position i)."""
+def formulas(facts: PositionFacts, terms: Sequence[FNode]) -> list[FNode]:
+    """The facts on positions as formulas on `terms` (`terms[i]` at the position i): each position equal to the
+    representative of its class, and the constant of each representative."""
     result: list[FNode] = []
-    for cls in sorted(sorted(cls) for cls in facts.classes):
-        first = terms[cls[0]]
-        result += [ps.EqualsOrIff(first, terms[i]) for i in cls[1:]]
-    result += [ps.EqualsOrIff(terms[i], c) for i, c in sorted(facts.consts.items())]
+    for i, (r, v) in enumerate(zip(facts.reps, facts.values)):
+        if r != i:
+            result.append(ps.EqualsOrIff(terms[r], terms[i]))
+        elif v is not None:
+            result.append(ps.EqualsOrIff(terms[i], v))
     return result
+
+
+def with_positions(
+    base: EqConstFacts[FNode], additions: Iterable[tuple[PositionFacts, Sequence[FNode]]]
+) -> EqConstFacts[FNode] | Bottom:
+    """The facts of `base` and of every position facts on its terms: the facts that `conjunct_facts` gives on the
+    formulas of `base` and `formulas(f, terms)`, without building the formulas. `BOTTOM` when two constants meet."""
+    eqs = base.eqs.copy()
+    consts: list[tuple[FNode, FNode]] = list(base.consts.items())
+
+    def equal(a: FNode, b: FNode) -> bool:
+        """Adds `a = b`; False when the two terms are different constants."""
+        if a.is_symbol():
+            if b.is_symbol():
+                eqs.union(a, b)
+            elif b.is_constant():
+                consts.append((a, b))
+        elif a.is_constant():
+            if b.is_symbol():
+                consts.append((b, a))
+            elif b.is_constant():
+                return a is b
+        return True
+
+    for f, terms in additions:
+        for i, (r, v) in enumerate(zip(f.reps, f.values)):
+            if r != i:
+                if not equal(terms[r], terms[i]):
+                    return BOTTOM
+            elif v is not None and not equal(terms[i], v):
+                return BOTTOM
+    return EqConstFacts.make(consts, eqs)
 
 
 def representatives(

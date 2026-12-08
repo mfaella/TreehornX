@@ -1,7 +1,8 @@
-"""Operations on `networkx.utils.UnionFind` (a partition of elements).
+"""A union-find (a partition of elements) and operations on it.
 
-An element that is not registered in a `UnionFind` is alone in its class. The functions never modify their inputs
-(`uf[x]` registers `x`, so they read the root only of registered elements); they return a new `UnionFind`.
+`UnionFind` keeps a dictionary from each registered element to its parent; `find` (and `uf[x]`) registers the element
+and halves the path. An element that is not registered is alone in its class. The module functions never modify their
+inputs (`root` reads the root without registering the element); they return a new `UnionFind`.
 
 The names follow the order by facts (a class is a fact `x = y`): `join` adds the facts (the union of the classes),
 `meet` keeps the common facts (two elements stay together only if they are together in every input).
@@ -11,20 +12,60 @@ The names follow the order by facts (a class is a fact `x = y`): `join` adds the
 from __future__ import annotations
 
 from itertools import chain
-from typing import Callable, Iterable, TypeVar
-
-import networkx as nx
+from typing import Callable, Generic, Iterable, Iterator, TypeVar
 
 
 T = TypeVar("T")
 R = TypeVar("R")
 
-UnionFind = nx.utils.UnionFind
+
+class UnionFind(Generic[T]):
+    __slots__ = ("parents",)
+
+    def __init__(self, parents: dict[T, T] | None = None) -> None:
+        self.parents: dict[T, T] = {} if parents is None else parents
+        """element → its parent; a root is its own parent."""
+
+    def find(self, x: T) -> T:
+        """The root of the class of `x`; registers `x` when it is new."""
+        parents = self.parents
+        parent = parents.setdefault(x, x)
+        while parent != x:
+            grandparent = parents[parent]
+            parents[x] = grandparent
+            x, parent = grandparent, parents[grandparent]
+        return x
+
+    def __getitem__(self, x: T) -> T:
+        return self.find(x)
+
+    def __iter__(self) -> Iterator[T]:
+        return iter(self.parents)
+
+    def union(self, *xs: T) -> None:
+        """Puts `xs` in one class (registers them)."""
+        if not xs:
+            return
+        target = self.find(xs[0])
+        for x in xs[1:]:
+            r = self.find(x)
+            if r != target:
+                self.parents[r] = target
+
+    def copy(self) -> UnionFind[T]:
+        return UnionFind(dict(self.parents))
+
+    def to_sets(self) -> Iterator[set[T]]:
+        """The classes of the registered elements."""
+        groups: dict[T, set[T]] = {}
+        for x in list(self.parents):
+            groups.setdefault(self.find(x), set()).add(x)
+        return iter(groups.values())
 
 
 def root(uf: UnionFind[T], x: T) -> T:
     """The root of the class of `x` in `uf` (`x` itself when it is not registered), without registering `x`."""
-    return uf[x] if x in uf.parents else x
+    return uf.find(x) if x in uf.parents else x
 
 
 def of(pairs: Iterable[tuple[T, T]]) -> UnionFind[T]:
@@ -46,7 +87,7 @@ def meet(*ufs: UnionFind[T]) -> UnionFind[T]:
             result.union(first[key], x)
         else:
             first[key] = x
-            result[x]  # register x as its own singleton
+            result.find(x)  # register x as its own singleton
     return result
 
 

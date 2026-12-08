@@ -29,13 +29,11 @@ uv run treehornx verify FILE.c --pre bst -m 1 -n 128 --check-sat         # CLI (
 uv run treehornx verify FILE.c --smt2                                   # dump one SMT-LIB2 system per exit status
 uv run treehornx verify FILE.c --tree-shape --pre bst --check-sat       # also check that the output heap is a tree
 uv run treehornx verify FILE.c --pre bst --post bst --check-sat         # also check that the output tree is a bst
-uv run treehornx verify FILE.c --pre bst --eq-prop 2 --const-prop 2 --check-sat   # with the eq/const phases
-uv run python scripts/benchmarks.py [--only SUBSTR] [--timeout S] [--out FILE.csv]
 ```
 
 - Integration tests call the `z3`/`eld` binaries and are skipped when they are not found. Solver binaries are shipped
-  under `scripts/solvers/linux/x86-64/` (z3, golem) and `tests/integration/solvers/` (eld, golem); the CLI takes
-  `--solvers-dir` and falls back to `PATH`. `PortfolioSolver` writes the system to a temporary file and races golem,
+  under `tests/integration/solvers/` (z3, eld, golem; `config.SOLVERS_DIR`); a local `./z3` at the repository root is
+  git-ignored. The CLI takes `--solvers-dir` and falls back to `PATH`. `PortfolioSolver` writes the system to a temporary file and races golem,
   z3 and eldarica on it (first sat/unsat wins, the others' process groups are killed); golem has no timeout flag, so
   it is killed when the timeout expires.
 - pysmt hash-conses the terms in the formula manager of its current environment (identity equality), so several
@@ -56,8 +54,8 @@ uv run python scripts/benchmarks.py [--only SUBSTR] [--timeout S] [--out FILE.cs
 - Postcondition tests: `tests/integration/test_post.py` (programs that are memory safe and build a tree, with
   `pre`/`post` pairs), `test_cli_post.py`, `tests/unit/analysis/chc/test_post_symbols.py`. `TestConfig.layer = "post"` with
   `TestConfig.post` selects `Post.make_system`.
-- Must-analysis tests: `tests/unit/analysis/abstract_interpretation/test_eq_const.py` (facts, positions, join,
-  `representatives`), `test_must_eq_const.py` (the engine on the clauses of a program: fewer arguments, no replaced
+- Must-analysis tests: `tests/unit/analysis/abstract_interpretation/test_eq_const.py` (facts, `PositionFacts` and its
+  canonical form, join, `with_positions`, `representatives`, `UnionFind`), `test_must_eq_const.py` (the engine on the clauses of a program: fewer arguments, no replaced
   symbol, no `x = x`, forward and backward fixpoints, backward removes more arguments), `tests/integration/test_eq_const_clauses.py` (z3 verdicts after the analysis).
 - ConstrTLab tests: `tests/unit/analysis/chc/test_constr_tlab.py` (printed predicates take exactly `args`, the
   symbols removed by the phases leave the clauses, the phases compose in both orders).
@@ -312,7 +310,8 @@ everything. The implementation follows the paper's "Efficient Implementation" fu
   (`ConstrTLab`, `symbol_generator`), `constraints`, `engines` (the generic symbolic engine and tree) and
   `abstract_interpretation`. The terms are pysmt formulas (no in-house term package).
 - `analysis/commons/clause.py` is the new encoding (predicates (TLab, slot), `Predicate`, `Clause`, `clauses_from_tree`,
-  `AnalysisContext`); it is not wired into `main.py` yet. `Predicate` and `Clause` take `classes` (sets of equal
+  `AnalysisContext`); it is not wired into `main.py` yet. The arguments of a predicate are pre, lab, post, then the
+  error flag e (e last: ~6% less z3 work on rb than e after pre). `Predicate` and `Clause` take `classes` (sets of equal
   symbols) and `constants`: the symbols, the quantified ones included, are replaced by their representative
   (`eq_const.py::representatives`: first argument, else first by name) or constant, the replaced arguments leave the
   predicate, and the trivial conjuncts (`x = x`) are removed. The predicate names are `THX<tlab id>_<slot|c>`, so two
@@ -325,9 +324,16 @@ everything. The implementation follows the paper's "Efficient Implementation" fu
   gamma(backward[head]), terms of premise i)` (the other premises keep their forward values; a query has no head
   part); `backward[P]` is the join over the places where P is a premise, started from the premises of the queries.
   It moves the node constraints of the last-edge clause down to the chain predicates (s, j). `values()` is the
-  backward result. Subclass `MustEqConstEngine` (facts `eq_const.py::EqConstFacts[int]`): `outputs()` drops the
-  predicates at `BOTTOM` and the clauses whose `result_body` clashes, and gives every predicate and clause its
-  classes and constants.
+  backward result. `post`/`pre` call `transfer(c, premises, head, terms)` (default `alpha(body, terms)`), which a
+  subclass may replace by a faster computation of the same value. Subclass `MustEqConstEngine` (facts
+  `eq_const.py::PositionFacts`, canonical tuples `reps`/`values`, so equal facts are equal tuples): `transfer` reads
+  the facts of a clause's constraints once (`clause_facts`) and adds the premise/head facts to a copy as unions
+  (`with_positions`), without building formulas; `outputs()` drops the predicates at `BOTTOM` and the clauses whose
+  body facts clash, and gives every predicate and clause its classes and constants. `utils/union_find.py::UnionFind`
+  is a dict-based union-find (path halving, `copy`), not networkx. Substitution: pysmt's `FNode.substitute` checks
+  the whole mapping at each call, so `Clause` looks up symbol arguments in the mapping and
+  `commons.substituted_conjuncts` substitutes all the constraints in one conjunction; `Predicate.arguments(role)` is
+  cached.
 - `notes/predicates.md` (+ `notes/rsc/*.png`) is the reference list of the paper's predicates/formulas the engine
   implements; consult it alongside the PDF when touching a `step_*` method.
 - The entry points are `analysis/chc/Lab/system.py::build_lab` and the `make_system` of `analysis/chc/pre`,

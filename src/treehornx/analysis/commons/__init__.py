@@ -1,9 +1,11 @@
-"""Parts shared by the analyses: `ConstrTLab`, `symbol_generator` and `non_trivial_conjuncts`."""
+"""Parts shared by the analyses: `ConstrTLab`, `symbol_generator`, `non_trivial_conjuncts` and
+`substituted_conjuncts`."""
 
 from __future__ import annotations
 
-from typing import Iterable, Iterator
+from typing import Iterable, Iterator, Mapping
 
+from pysmt import shortcuts as ps
 from pysmt.fnode import FNode
 from pysmt.rewritings import conjunctive_partition
 from pysmt.typing import INT, PySMTType
@@ -25,4 +27,15 @@ def non_trivial_conjuncts(constraints: Iterable[FNode]) -> list[FNode]:
     return [c for constraint in constraints for c in conjunctive_partition(constraint.simplify()) if not c.is_true()]
 
 
-__all__ = ["ConstrTLab", "non_trivial_conjuncts", "symbol_generator"]
+def substituted_conjuncts(constraints: Iterable[FNode], mapping: Mapping[FNode, FNode]) -> list[FNode]:
+    """`non_trivial_conjuncts` of `constraints` after the substitution `mapping`. pysmt checks every key and value of
+    the mapping at each `substitute` call, so the constraints are substituted together, in one conjunction."""
+    raw = list(constraints)
+    if len(raw) < 2:  # noqa: PLR2004
+        return non_trivial_conjuncts(c.substitute(mapping) for c in raw)
+    conjunction = ps.And(raw).substitute(mapping)
+    same_shape = conjunction.is_and() and len(conjunction.args()) == len(raw)
+    return non_trivial_conjuncts(conjunction.args() if same_shape else [conjunction])
+
+
+__all__ = ["ConstrTLab", "non_trivial_conjuncts", "substituted_conjuncts", "symbol_generator"]

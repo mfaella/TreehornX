@@ -13,7 +13,6 @@ dependencies = [
     "frozendict",
     "typing-extensions",
     "loguru",
-    "networkx",
     # tui
     "typer",
     "rich",
@@ -31,7 +30,6 @@ dev = [
     "isort",
     "pyright",
     "types-humanfriendly",
-    "types-networkx>=3.6.1.20260321",
     "z3-solver",  # tests/unit/analysis/chc/test_psi_rb.py
     "pytest",
     "pytest-cov",

@@ -28,8 +28,9 @@ Both passes compute a least fixpoint from `BOTTOM`. `alpha` must be monotone and
 chains, otherwise the fixpoint may not terminate on systems with cycles. `values()` is the backward result (the
 forward one without `backward`); `result_body(c)` is the body of c with these values on its premises and its head.
 
-`post` and `pre` are cached by the clause and the values they read (`fact_key`); `evaluations` counts the clauses
-evaluated, `cache_hits` the results reused.
+`post` and `pre` compute `transfer(c, premises, head, terms) = alpha(body, terms)`, which a subclass can replace by a
+faster computation of the same value. They are cached by the clause and the values they read (`fact_key`);
+`evaluations` counts the clauses evaluated, `cache_hits` the results reused.
 """
 
 from __future__ import annotations
@@ -110,22 +111,30 @@ class ClauseMustEngine(ABC, Generic[F]):
             self._constraints[c] = c.constraints()
         return self._constraints[c]
 
-    def _body(
-        self, c: Clause, values: dict[Predicate, F | Bottom], head: F | Bottom | None = None
-    ) -> list[FNode] | Bottom:
-        """The constraints of `c`, `values` of its premises on their terms and, when given, `head` on the terms of its
-        head; `BOTTOM` when one of them is `BOTTOM`."""
-        if isinstance(head, Bottom):
-            return BOTTOM
-        parts = list(self.constraints(c))
-        for p, terms in c.premise_terms():
+    def _premise_values(self, c: Clause, values: dict[Predicate, F | Bottom]) -> list[F] | Bottom:
+        """`values` of the premises of `c`, in order; `BOTTOM` when one of them is `BOTTOM`."""
+        result: list[F] = []
+        for p in c.premise_predicates():
             f = values[p]
             if isinstance(f, Bottom):
                 return BOTTOM
+            result.append(f)
+        return result
+
+    def body(self, c: Clause, premises: Sequence[F], head: F | None = None) -> list[FNode]:
+        """The constraints of `c`, the facts `premises` of its premises on their terms and, when given, `head` on the
+        terms of its head."""
+        parts = list(self.constraints(c))
+        for (_, terms), f in zip(c.premise_terms(), premises):
             parts += self.gamma(f, terms)
         if head is not None:
             parts += self.gamma(head, c.head_terms())
         return parts
+
+    def transfer(self, c: Clause, premises: Sequence[F], head: F | None, terms: Sequence[FNode]) -> F | Bottom:
+        """`alpha(body(c, premises, head), terms)`. A subclass can override it with a faster computation of the same
+        value."""
+        return self.alpha(self.body(c, premises, head), terms)
 
     def _cached(self, key: tuple[object, ...], compute: Callable[[], F | Bottom]) -> F | Bottom:
         if key in self._cache:
@@ -137,18 +146,12 @@ class ClauseMustEngine(ABC, Generic[F]):
 
     def post(self, c: Clause) -> F | Bottom:
         """The value that `c` gives its head with the forward values of its premises."""
-        values: list[F] = []
-        for p in c.premise_predicates():
-            f = self._forward[p]
-            if isinstance(f, Bottom):
-                return BOTTOM
-            values.append(f)
-
-        def compute() -> F | Bottom:
-            body = self._body(c, self._forward)
-            return BOTTOM if isinstance(body, Bottom) else self.alpha(body, c.head_terms())
-
-        return self._cached(("post", c, *map(self.fact_key, values)), compute)
+        premises = self._premise_values(c, self._forward)
+        if isinstance(premises, Bottom):
+            return BOTTOM
+        return self._cached(
+            ("post", c, *map(self.fact_key, premises)), lambda: self.transfer(c, premises, None, c.head_terms())
+        )
 
     def pre(self, c: Clause, i: int) -> F | Bottom:
         """The value that `c` gives its premise i with the forward values of its premises and the backward value of its
@@ -156,12 +159,13 @@ class ClauseMustEngine(ABC, Generic[F]):
         head = None if c.head is None else self._backward[c.head]
         if isinstance(head, Bottom):
             return BOTTOM
-
-        def compute() -> F | Bottom:
-            body = self._body(c, self._forward, head)
-            return BOTTOM if isinstance(body, Bottom) else self.alpha(body, c.premise_terms()[i][1])
-
-        return self._cached(("pre", c, i, None if head is None else self.fact_key(head)), compute)
+        premises = self._premise_values(c, self._forward)
+        if isinstance(premises, Bottom):
+            return BOTTOM
+        return self._cached(
+            ("pre", c, i, None if head is None else self.fact_key(head)),
+            lambda: self.transfer(c, premises, head, c.premise_terms()[i][1]),
+        )
 
     def _worklist(
         self,
@@ -224,7 +228,17 @@ class ClauseMustEngine(ABC, Generic[F]):
     def value(self, p: Predicate) -> F | Bottom:
         return self.values()[p]
 
+    def result_values(self, c: Clause) -> tuple[list[F], F | None] | Bottom:
+        """`values()` of the premises and of the head of `c` (None for a query); `BOTTOM` when one of them is
+        `BOTTOM`."""
+        values = self.values()
+        head = None if c.head is None else values[c.head]
+        premises = self._premise_values(c, values)
+        if isinstance(head, Bottom) or isinstance(premises, Bottom):
+            return BOTTOM
+        return premises, head
+
     def result_body(self, c: Clause) -> list[FNode] | Bottom:
         """The body of `c` with `values()` on its premises and its head; `BOTTOM` when one of them is `BOTTOM`."""
-        values = self.values()
-        return self._body(c, values, None if c.head is None else values[c.head])
+        values = self.result_values(c)
+        return values if isinstance(values, Bottom) else self.body(c, *values)
