@@ -63,6 +63,7 @@ from treehornx.enum_models.shape import label_errors, pair_errors
 from treehornx.enum_models.TaintingEngine import TaintingEngine
 from treehornx.feature_flags import FeatureFlags
 from treehornx.parser import SubsetError, parse_file
+from treehornx.ptr_liveness import nullify_dead_pointers
 from treehornx.symbolic_tree import NO_SPLIT, Edge, SymbolicTree, ordered
 from treehornx.tui import console, critical, error, fail, info, progress, success, warning
 
@@ -833,6 +834,14 @@ def verify_cmd(
         bool,
         typer.Option("--merge", help="merge the cp-equivalent predicates (syntactic bodies) after --prop"),
     ] = False,
+    ptr_liveness: Annotated[
+        bool,
+        typer.Option(
+            "--ptr-liveness/--no-ptr-liveness",
+            help="set every pointer variable but the root to nil on the CFG edges where it dies (liveness): fewer "
+            "labels, same verdicts",
+        ),
+    ] = True,
     prune_pairs: Annotated[
         bool,
         typer.Option(
@@ -866,6 +875,8 @@ def verify_cmd(
         if function is None:
             raise typer.Exit(1)
         info(f"Parent field: {parent}, nil in every input node and not a child for the automata.")
+    if ptr_liveness:
+        function = nullify_dead_pointers(function)
     if ignore_tree_shape and (tree_shape or post is None):
         error("--ignore-tree-shape needs --post and excludes --tree-shape.")
         raise typer.Exit(1)

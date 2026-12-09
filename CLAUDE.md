@@ -70,6 +70,9 @@ uv run treehornx verify FILE.c --pre bst --post bst --ignore-mem-safety --ignore
   merged system of a program after the eq/const analysis: fewer predicates, every premise keeps its clauses).
 - ConstrTLab tests: `tests/unit/analysis/chc/test_constr_tlab.py` (printed predicates take exactly `args`, the
   symbols removed by the phases leave the clauses, the phases compose in both orders).
+- Pointer liveness tests: `tests/unit/test_ptr_liveness.py` (a nil after the last read, none on the branch that
+  proves it, loop exit through a trampoline, root and exit edges untouched; on every C file the original statements
+  keep their order, jumps and liveness, and a second pass changes nothing).
 
 ## Pipeline
 
@@ -80,6 +83,15 @@ uv run treehornx verify FILE.c --pre bst --post bst --ignore-mem-safety --ignore
    pycparser into `ir.py`. The IR mirrors Sec. 2 of the paper: pointer vars, data vars, pointer fields and data
    fields are four separately-numbered namespaces; the root is pointer var 0; the only branch is `IfGoto`.
    Uninitialised data vars are inputs (nondeterministic), pointer vars are nil.
+   Then the CLI (`--ptr-liveness`, default on; `--no-ptr-liveness`) runs `ptr_liveness.py::nullify_dead_pointers`:
+   a backward liveness fixpoint on the pointer variables (Exit reads the root) and `v := nil` on every CFG edge where
+   v dies (live at or assigned by the source, dead at the target), except the root, the edges into Exit and the
+   edges where v is already nil (assigned nil by the source, proved nil by the branch, or set to nil by the run of
+   `:= nil` at the target, so the pass is idempotent). On an IfGoto jump the nils go into a trampoline appended at
+   the end. A dead variable left on a node splits the labels (every frame keeps its nil bit, the node its last
+   update): Lab labels, m = 1, AVL height insert 5507 -> 2235, rb delete 30416 -> 2288; split 1, prop 2, merge:
+   AVL height pre/post z3 1405 -> 853 s, rb delete pre/post unknown -> sat (531 s). A nil just before a
+   reassignment (`x := nil; x := q->right`) also helps: skipping it gives 2451 AVL height labels.
 2. **Enumerate the shape** — `enum_models/LabEngine.py` (on top of the generic worklist fixpoint in
    `symbolic/SymbolicEngine.py`) computes every *label* (a node's log of frames) and every *pair*
    (parent label, child label, child index j) reachable within bounds m (allocations) and n (frames per label).
