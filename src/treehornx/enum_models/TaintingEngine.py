@@ -60,7 +60,10 @@ class TaintingEngine(SymbolicExecutionEngine):
 
     @cached_property
     def child_fields(self) -> tuple[int, ...]:
-        return tuple(range(self.env.k + self.env.m))
+        """The child slots that are edges of the output tree: all but the parent field (`--parent`), which neither
+        seeds a trail (T3) nor has a structural child (T2)."""
+        parent = self.env.func.node.parent_field
+        return tuple(j for j in range(self.env.k + self.env.m) if j != parent)
 
     @property
     def root(self) -> int:

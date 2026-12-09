@@ -104,7 +104,8 @@ class AnalysisContext:
     @property
     def child_fields(self) -> tuple[int, ...]:
         """The pointer fields that are children of the output tree (all but the parent field)."""
-        return self.function.node.pointer_fields_ids
+        node = self.function.node
+        return tuple(j for j in node.pointer_fields_ids if node.is_child_field(j))
 
     # symbols -----------------------------------------------------------------
 

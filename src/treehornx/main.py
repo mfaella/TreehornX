@@ -25,6 +25,7 @@ from treehornx.analysis.chc.solvers import CHCSolver, SolverError, Status, Z3Sol
 from treehornx.analysis.chc.system import CHCSystem, predicates
 from treehornx.analysis.commons.clause import AnalysisContext, clauses_from_tree
 from treehornx.analysis.constraints.errors import (
+    combined_label_error,
     memory_label_error,
     post_label_error,
     shape_edge_error,
@@ -125,6 +126,7 @@ POST: dict[str, Callable[[], SDTAContext]] = {
 
 TREE_SHAPE = "TREE_SHAPE"
 POST_CHECK = "POST"
+COMBINED = "COMBINED"
 
 
 @dataclass
@@ -356,12 +358,17 @@ def verify(
     flags: FeatureFlags,
     tree_shape: bool = False,
     post: Callable[[], SDTAContext] | None = None,
+    separate: bool = False,
 ) -> Stats:
     """Enumerates the labels, reports the exit statuses that are trivially unreachable and builds, dumps (into the
-    folder `smt2`), prints and solves the CHC systems of the others. With `tree_shape` or `post`, memory safety is
-    assumed: the memory systems are not built and the runs ending in ERR, OOM or label overflow are dropped;
-    `tree_shape` builds the system checking that the output heap is a tree and `post` (a negated postcondition) the
-    system checking that no output tree is accepted by it. Every system is on the inputs accepted by `pre`.
+    folder `smt2`), prints and solves the CHC systems. Every system is on the inputs accepted by `pre`.
+
+    By default one system, `COMBINED` (`run_combined`), checks memory safety, the tree shape of the output heap (with
+    `tree_shape` or `post`) and the postcondition `post` (a negated postcondition) together, without assumptions.
+    With `separate`, one system per check: one per exit status reached when neither `tree_shape` nor `post` is
+    given; else `tree_shape` builds the system checking that the output heap is a tree and `post` the system checking
+    that no output tree is accepted by it, both assuming memory safety (the runs ending in ERR, OOM or label overflow
+    are dropped), and `post` also assumes the tree shape.
 
     `pre` and `post` build the automata: every system is built in its own pysmt environment (`fresh_pysmt_env`), so
     its terms are built again in it."""
@@ -386,6 +393,10 @@ def verify(
 
     def run(check: str, tree: SymbolicTree[TLab], make_context: Callable[[], AnalysisContext]) -> None:
         run_check(function, check, tree, make_context, smt2, print_chc, solver, timeout, flags, stats)
+
+    if not separate:
+        run_combined(env, lab_tree, reached, pre_ctx, post, tree_shape or post is not None, run, stats)
+        return stats
 
     def memory_context(code: ExitCode) -> AnalysisContext:
         return AnalysisContext(env, pre=pre_ctx(), label_error=memory_label_error([code], env))
@@ -434,6 +445,61 @@ def verify(
         run(POST_CHECK, shape_tree, post_context)
 
     return stats
+
+
+def run_combined(
+    env: Env,
+    lab_tree: SymbolicTree[TLab],
+    reached: set[ExitCode],
+    pre_ctx: Callable[[], SDTAContext | None],
+    post: Callable[[], SDTAContext] | None,
+    shape: bool,
+    run: Callable[[str, SymbolicTree[TLab], Callable[[], AnalysisContext]], None],
+    stats: Stats,
+) -> None:
+    """The system `COMBINED`, whose error is a memory error (every exit status), with `shape` a shape error and with
+    `post` a post error. Without `shape` it is on the Lab labels, and it is not built when no exit status is reached.
+    With `shape` it is on the tainting of all the runs (the runs ending in ERR, OOM or label overflow included): the
+    post error of a run that is not memory safe or not a tree has no meaning, but such a run raises the memory or
+    the shape error anyway, so the system is sat iff the separate checks are."""
+    codes = tuple(EXIT_CODES.values())
+    if not shape:
+        if not reached & set(codes):
+            return
+        info(f"{COMBINED}: one system for every memory exit status.")
+
+        def memory_context() -> AnalysisContext:
+            return AnalysisContext(env, pre=pre_ctx(), label_error=memory_label_error(codes, env))
+
+        run(COMBINED, lab_tree, memory_context)
+        return
+
+    checks = "memory safety, the tree shape" + (" and the postcondition" if post is not None else "")
+    info(f"{COMBINED}: one system checks {checks} together, without assumptions (--separate: one system per check).")
+
+    def taint() -> tuple[TaintingEngine, SymbolicTree[TLab]]:
+        engine = TaintingEngine.from_lab(lab_tree, env)
+        return engine, engine.finals()
+
+    (engine, tree), stats.taints_generation_elapsed_time = progress("Generating taints", taint)
+    stats.tainted_labels_count = len(tree.labels)
+    stats.record_memory("taints")
+    console.print(
+        f"Taint generation completed in {format_timespan(stats.taints_generation_elapsed_time)}: "
+        f"{stats.tainted_labels_count} tainted labels."
+    )
+
+    def context() -> AnalysisContext:
+        post_ctx = None if post is None else post()
+        return AnalysisContext(
+            env,
+            pre=pre_ctx(),
+            post=post_ctx,
+            label_error=combined_label_error(engine, codes, env, post_ctx),
+            edge_error=shape_edge_error(engine),
+        )
+
+    run(COMBINED, tree, context)
 
 
 def report_exit_codes(reached: set[ExitCode], stats: Stats) -> None:
@@ -703,17 +769,23 @@ def verify_cmd(
     produce_json: Annotated[bool, typer.Option("--json", help="dump the statistics in a JSON file")] = False,
     tree_shape: Annotated[
         bool,
-        typer.Option(
-            "--tree-shape", help="check that the output heap is a tree (under --pre, if given), assuming memory safety"
-        ),
+        typer.Option("--tree-shape", help="also check that the output heap is a tree (under --pre, if given)"),
     ] = False,
     post: Annotated[
         PostType | None,
         typer.Option(
             "--post",
-            help="check that the output tree satisfies this postcondition (under --pre), assuming memory safety",
+            help="also check that the output tree satisfies this postcondition (under --pre), and its tree shape",
         ),
     ] = None,
+    separate: Annotated[
+        bool,
+        typer.Option(
+            "--separate",
+            help="one system per check instead of one combined system: per memory exit status, or --tree-shape and "
+            "--post, each assuming memory safety (and --post the tree shape)",
+        ),
+    ] = False,
     split: Annotated[
         int,
         typer.Option(
@@ -786,6 +858,7 @@ def verify_cmd(
         FeatureFlags(split=split, prune_pairs=prune_pairs, prop=prop),
         tree_shape,
         POST[post] if post else None,
+        separate,
     )
     dump_stats(function, stats, produce_csv, produce_json)
 

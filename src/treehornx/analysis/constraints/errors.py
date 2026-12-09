@@ -12,7 +12,11 @@ The checks:
 * tree shape (`shape_label_error`, `shape_edge_error`): the shape errors of the taints (`enum_models/shape.py`,
   POPL27 Fig. 9);
 * postcondition (`post_label_error`): A¬post accepts the output tree at its root (SQ1), or the output is empty and
-  A¬post accepts the empty tree (SQ2). The output heap is assumed to be a tree, so no edge is an error.
+  A¬post accepts the empty tree (SQ2). The output heap is assumed to be a tree, so no edge is an error;
+* combined (`combined_label_error`, with `shape_edge_error`): memory, tree shape and postcondition in one system, on
+  the tainting of all the runs (the runs ending in a memory error included). The post error of a run that is not
+  memory safe or not a tree has no meaning, but such a run raises the memory or shape error anyway: the system is
+  sat iff the three checks are.
 """
 
 from __future__ import annotations
@@ -107,5 +111,22 @@ def post_label_error(engine: TaintingEngine, post: SDTAContext, accept_empty: bo
         accepted = post.psiF(dict(states)) if states and is_output_root(engine, label) else ps.FALSE()
         empty = ps.Bool(accept_empty and is_empty_output(engine, label))
         return ps.Or(accepted, empty).simplify()
+
+    return error
+
+
+# combined --------------------------------------------------------------------
+
+
+def combined_label_error(
+    engine: TaintingEngine, exit_codes: Iterable[ExitCode], env: Env, post: SDTAContext | None = None
+) -> LabelError:
+    """The memory error of `exit_codes`, the shape error of the node, or (with `post`) the post error."""
+    errors = [memory_label_error(exit_codes, env), shape_label_error(engine)]
+    if post is not None:
+        errors.append(post_label_error(engine, post))
+
+    def error(label: TLab, states: States) -> FNode:
+        return ps.Or([e(label, states) for e in errors]).simplify()
 
     return error
