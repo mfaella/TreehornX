@@ -30,7 +30,7 @@ uv run treehornx verify FILE.c --smt2 . --no-check-sat                  # only w
 uv run treehornx verify FILE.c --tree-shape --pre bst --z3 ./z3         # one system: memory safety + tree shape
 uv run treehornx verify FILE.c --pre bst --post bst --split 1 --prop 2  # one system: memory, tree shape, output is a bst
 uv run treehornx verify FILE.c --pre rb --post rb --prop 2 --merge       # merge the cp-equivalent predicates
-uv run treehornx verify FILE.c --pre bst --post bst --separate          # one system per check, with the assumptions
+uv run treehornx verify FILE.c --pre bst --post bst --ignore-mem-safety --ignore-tree-shape  # assume them, check post
 ```
 
 - The CLI solves with z3 only (`--check-sat` is the default, `--no-check-sat` turns it off): the binary of `--z3 PATH`,
@@ -57,10 +57,10 @@ uv run treehornx verify FILE.c --pre bst --post bst --separate          # one sy
   branch).
 - Tree-shape tests: `tests/integration/test_tree_shape.py` (`*_shape_*` programs, each also checked memory safe;
   safe cases also assert that `finals()` has a root, so SAT is not vacuous), `test_tree_shape_pre.py` (`*_pre_shape_*`
-  programs whose verdict depends on the precondition), `test_cli_tree_shape.py` (separate and combined); unit tests in `tests/unit/enum_models/test_taint.py` (including completeness of
+  programs whose verdict depends on the precondition), `test_cli_tree_shape.py` (combined, `--ignore-mem-safety`); unit tests in `tests/unit/enum_models/test_taint.py` (including completeness of
   `finals()` against per-tree fixpoints) and `test_shape.py`. `TestConfig.layer = "tree_shape"` selects `TreeShape.make_system`.
 - Postcondition tests: `tests/integration/test_post.py` (programs that are memory safe and build a tree, with
-  `pre`/`post` pairs), `test_cli_post.py` (separate and combined: COMBINED equals the post verdict on a memory safe
+  `pre`/`post` pairs), `test_cli_post.py` (with the two `--ignore-*` and combined: COMBINED equals the post verdict on a memory safe
   program that builds a tree), `tests/unit/analysis/chc/test_post_symbols.py`. `TestConfig.layer = "post"` with
   `TestConfig.post` selects `Post.make_system`.
 - Must-analysis tests: `tests/unit/analysis/abstract_interpretation/test_eq_const.py` (facts, `PositionFacts` and its
@@ -181,11 +181,14 @@ uv run treehornx verify FILE.c --pre bst --post bst --separate          # one sy
    has no meaning, but that run raises the memory or shape error anyway, so COMBINED is sat iff the separate checks
    all are (checked on the 130 test cases). Cost (split 1, `--prop 2`, z3 5.3.3): about the post system alone; rb
    insert 107 s vs 143 s for the three separate checks, AVL insert 153 s vs 199 s.
-   **`--separate`**: one system per check, with the composition assumptions of the paper: without `--tree-shape`/
-   `--post` one system per exit status reached (step 6); else the memory systems are not built and `main.
-   without_memory_errors` drops the final Lab labels ending in ERR, OOM or label overflow (and their pairs) before
-   the tainting, and `--post` also assumes the tree shape (steps 7, 8).
-7. **Tree shape (`--tree-shape`, check `TREE_SHAPE` with `--separate`)** — the shape errors of the taints. Steps:
+   **`--ignore-mem-safety`, `--ignore-tree-shape`** (they replace `--separate`): assume a property instead of
+   checking it, still one system. `--ignore-mem-safety`: `main.without_memory_errors` drops the final Lab labels
+   ending in ERR, OOM or label overflow, their pairs and their cones (`main.pruned`, then `filter_edges`), before
+   the tainting, and the memory error leaves the label error (no system without `--tree-shape`/`--post`).
+   `--ignore-tree-shape` (needs `--post`, excludes `--tree-shape`): `main.without_shape_errors` drops the tainted
+   labels with `label_errors`, the pairs with `pair_errors` and their cones, and the shape errors leave the system
+   (`combined_label_error(shape=False)`, `no_edge_error`).
+7. **Tree shape (`--tree-shape`)** — the shape errors of the taints. Steps:
    - `enum_models/TaintingEngine.py` (a `SymbolicEngine[TLab]`) starts from the final (untainted) TLabs of
      `LabEngine` and saturates Rules 1–5 of POPL27 Fig. 5: `step_int` = T5 (a trail
      ending on the node, via `points_here`, taints it) + T3 (a tainted node seeds a ⊤ trail at the last
@@ -203,8 +206,8 @@ uv run treehornx verify FILE.c --pre bst --post bst --separate          # one sy
    - `analysis/chc/TreeShape/`: `tree_shape_from_lab`/`build_tree_shape` (taints on top of `build_lab`),
      `tree_shape_tree` (ConstrTLab tree, with `pre_phase`), `TreeShapeRunner` (predicates `TreeShape<id>`,
      `is_error` = shape errors of `label.tlab`, `is_pair_error` = shape errors of the pair), `make_system`.
-8. **Postcondition (`--post NAME`, check `POST` with `--separate`)** — with `--separate` it runs after the tree-shape
-   check and assumes it holds (no shape errors in this system). `NAME` is the positive property; `main.POST` maps it to the negated automaton A¬post
+8. **Postcondition (`--post NAME`)** — with `--ignore-tree-shape` the system assumes the tree shape (no shape
+   errors in it). `NAME` is the positive property; `main.POST` maps it to the negated automaton A¬post
    (`not_*_ctx`; rb has none, `rb_struct` checks the red-black structure without the bst order).
    `ConstrTLab` with `builder.post` carries the states of A¬post as data (`analysis/constr/post.py::PostSymbols`): `post_n`
    for an output node (tainted and active),

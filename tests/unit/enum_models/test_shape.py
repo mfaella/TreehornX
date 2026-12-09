@@ -8,7 +8,7 @@ from treehornx.enum_models.enviroment import Env
 from treehornx.enum_models.LabEngine import LabEngine
 from treehornx.enum_models.shape import ShapeError, label_errors, pair_errors
 from treehornx.enum_models.TaintingEngine import TaintingEngine
-from treehornx.main import without_memory_errors
+from treehornx.main import without_memory_errors, without_shape_errors
 from treehornx.parser import parse_file
 
 
@@ -16,11 +16,17 @@ C_FILES = Path(__file__).parents[2] / "integration" / "c_files"
 N = 24
 
 
-def shape_errors(program: str, m: int) -> set[ShapeError]:
+def tainting(program: str, m: int) -> TaintingEngine:
     function = parse_file(str(C_FILES / f"{program}.c"))
     env = Env(function, len(function.node.pointer_fields), m, N)
-    engine = TaintingEngine.from_lab(without_memory_errors(LabEngine(env).finals(), env), env)
+    return TaintingEngine.from_lab(without_memory_errors(LabEngine(env).finals(), env), env)
+
+
+def shape_errors(program: str, m: int, drop: bool = False) -> set[ShapeError]:
+    engine = tainting(program, m)
     shape = engine.finals()
+    if drop:
+        shape = without_shape_errors(shape, engine)
     errors = {e for label in shape.labels for e in label_errors(engine, label)}
     return errors | {e for pair in shape.edges for e in pair_errors(engine, pair)}
 
@@ -42,3 +48,16 @@ def shape_errors(program: str, m: int) -> set[ShapeError]:
 )
 def test_shape_errors(program: str, m: int, expected: set[ShapeError]) -> None:
     assert shape_errors(program, m) == expected
+
+
+@pytest.mark.parametrize(
+    ("program", "m"), [("sll_unsafe_circular", 0), ("bst_unsafe_shape_seed", 1), ("bst_unsafe_shape_free_moved", 0)]
+)
+def test_without_shape_errors_drops_them(program: str, m: int) -> None:
+    assert shape_errors(program, m, drop=True) == set()
+
+
+def test_without_shape_errors_keeps_a_tree_without_errors() -> None:
+    engine = tainting("sll_safe_reverse", 0)
+    shape = engine.finals()
+    assert without_shape_errors(shape, engine) == shape

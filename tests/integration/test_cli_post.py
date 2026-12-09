@@ -7,7 +7,7 @@ from typer.testing import CliRunner
 
 from treehornx.analysis.chc.solvers import Z3Solver
 from treehornx.feature_flags import FeatureFlags
-from treehornx.main import COMBINED, POST, POST_CHECK, PRE, TREE_SHAPE, app, verify
+from treehornx.main import COMBINED, POST, PRE, app, verify
 from treehornx.parser import parse_file
 
 from .config import C_FILES, solver_available, solver_dir
@@ -19,7 +19,8 @@ PROGRAM = C_FILES / "sll_safe_shape_increment.c"
 
 
 @pytest.mark.parametrize(("pre", "expected"), [(None, "unsat"), ("sll_sorted", "sat")])
-def test_verify_reports_post(pre: str | None, expected: str) -> None:
+def test_verify_post_assuming_memory_safety_and_tree_shape(pre: str | None, expected: str) -> None:
+    """--ignore-mem-safety and --ignore-tree-shape: the system checks the postcondition alone."""
     solver = Z3Solver(solver_dir("z3"))
     stats = verify(
         parse_file(str(PROGRAM)),
@@ -32,11 +33,10 @@ def test_verify_reports_post(pre: str | None, expected: str) -> None:
         120,
         FeatureFlags(),
         post=POST["sll_sorted"],
-        separate=True,
+        ignore_mem_safety=True,
+        ignore_tree_shape=True,
     )
-    assert stats.outcome[POST_CHECK] == expected
-    # the taints are enumerated for the postcondition alone
-    assert TREE_SHAPE not in stats.outcome
+    assert stats.outcome == {COMBINED: expected}
     assert stats.tainted_labels_count > 0
 
 

@@ -2,7 +2,6 @@
 
 import contextlib
 import csv
-import functools
 import json
 import math
 import resource
@@ -27,9 +26,8 @@ from treehornx.analysis.commons.clause import AnalysisContext, clauses_from_tree
 from treehornx.analysis.constraints.errors import (
     combined_label_error,
     memory_label_error,
-    post_label_error,
+    no_edge_error,
     shape_edge_error,
-    shape_label_error,
 )
 from treehornx.analysis.constraints.sdta.SDTAContext import (
     SDTAContext,
@@ -61,10 +59,11 @@ from treehornx.enum_models.enviroment import Env
 from treehornx.enum_models.helpers import label_exit
 from treehornx.enum_models.labels import ExitCode, TLab
 from treehornx.enum_models.LabEngine import LabEngine
+from treehornx.enum_models.shape import label_errors, pair_errors
 from treehornx.enum_models.TaintingEngine import TaintingEngine
 from treehornx.feature_flags import FeatureFlags
 from treehornx.parser import SubsetError, parse_file
-from treehornx.symbolic_tree import NO_SPLIT, SymbolicTree, ordered
+from treehornx.symbolic_tree import NO_SPLIT, Edge, SymbolicTree, ordered
 from treehornx.tui import console, critical, error, fail, info, progress, success, warning
 
 
@@ -126,8 +125,6 @@ POST: dict[str, Callable[[], SDTAContext]] = {
 }
 """The negated automaton of each postcondition: it accepts the output trees that violate it."""
 
-TREE_SHAPE = "TREE_SHAPE"
-POST_CHECK = "POST"
 COMBINED = "COMBINED"
 
 
@@ -140,8 +137,13 @@ class Stats:
     largest_label_length: int = 0
     trivially_safe: dict[str, bool] = field(default_factory=dict[str, bool])
     system_creation_elapsed_time: dict[str, float] = field(default_factory=dict[str, float])
+    analysis_elapsed_time: dict[str, float] = field(default_factory=dict[str, float])
+    """The must analysis (`--prop`) and the merging (`--merge`) of every system of the check, a part of its
+    creation time."""
     smt2_dumping_elapsed_time: dict[str, float] = field(default_factory=dict[str, float])
     check_sat_elapsed_time: dict[str, float] = field(default_factory=dict[str, float])
+    largest_check_sat_elapsed_time: dict[str, float] = field(default_factory=dict[str, float])
+    """The longest resolution of one system of the check."""
     outcome: dict[str, str] = field(default_factory=dict[str, str])
     prune_elapsed_time: float = 0.0
     prune_pairs_checked: int = 0
@@ -154,6 +156,8 @@ class Stats:
     queries_count: dict[str, int] = field(default_factory=dict[str, int])
     system_args_count: dict[str, int] = field(default_factory=dict[str, int])
     """The arguments of the predicates of every system of the check (sum of the arities)."""
+    largest_arity: dict[str, int] = field(default_factory=dict[str, int])
+    """The largest arity of a predicate of the systems of the check."""
     memory_peak_mb: dict[str, float] = field(default_factory=dict[str, float])
     """The peak resident memory of the process (MB) after each step, so far."""
     solver_memory_peak_mb: dict[str, float] = field(default_factory=dict[str, float])
@@ -169,8 +173,11 @@ class Stats:
         """Sets the number of systems of `check` and zeroes its times."""
         self.systems_count[check] = systems
         self.system_creation_elapsed_time[check] = 0.0
+        self.analysis_elapsed_time[check] = 0.0
         self.smt2_dumping_elapsed_time[check] = 0.0
         self.check_sat_elapsed_time[check] = 0.0
+        self.largest_check_sat_elapsed_time[check] = 0.0
+        self.largest_arity[check] = 0
 
     def add_counts(self, check: str, predicates: int, clauses: int, queries: int) -> None:
         self.predicates_count[check] = self.predicates_count.get(check, 0) + predicates
@@ -360,17 +367,18 @@ def verify(
     flags: FeatureFlags,
     tree_shape: bool = False,
     post: Callable[[], SDTAContext] | None = None,
-    separate: bool = False,
+    ignore_mem_safety: bool = False,
+    ignore_tree_shape: bool = False,
 ) -> Stats:
     """Enumerates the labels, reports the exit statuses that are trivially unreachable and builds, dumps (into the
-    folder `smt2`), prints and solves the CHC systems. Every system is on the inputs accepted by `pre`.
+    folder `smt2`), prints and solves the system `COMBINED` (`run_combined`) on the inputs accepted by `pre`: it
+    checks memory safety, the tree shape of the output heap (with `tree_shape` or `post`) and the postcondition `post`
+    (a negated postcondition) together.
 
-    By default one system, `COMBINED` (`run_combined`), checks memory safety, the tree shape of the output heap (with
-    `tree_shape` or `post`) and the postcondition `post` (a negated postcondition) together, without assumptions.
-    With `separate`, one system per check: one per exit status reached when neither `tree_shape` nor `post` is
-    given; else `tree_shape` builds the system checking that the output heap is a tree and `post` the system checking
-    that no output tree is accepted by it, both assuming memory safety (the runs ending in ERR, OOM or label overflow
-    are dropped), and `post` also assumes the tree shape.
+    `ignore_mem_safety` assumes memory safety: the runs ending in ERR, OOM or label overflow and their cones are
+    dropped (`without_memory_errors`) and no memory error is checked. `ignore_tree_shape` assumes the tree shape: the
+    labels and pairs with a shape error and their cones are dropped after the tainting (`without_shape_errors`) and
+    no shape error is checked; it overrides `tree_shape`.
 
     `pre` and `post` build the automata: every system is built in its own pysmt environment (`fresh_pysmt_env`), so
     its terms are built again in it."""
@@ -388,7 +396,15 @@ def verify(
     console.print(f"Generated {stats.labels_count} labels.\nLargest label length: {stats.largest_label_length}.")
 
     reached = {label_exit(label.lab, env) for label in lab_tree.labels}
-    report_exit_codes(reached, stats)
+    codes: tuple[ExitCode, ...] = ()
+    if ignore_mem_safety:
+        info("Memory safety is assumed: the runs ending in ERR, OOM or LABEL_OVERFLOW are dropped.")
+        lab_tree = without_memory_errors(lab_tree, env)
+    else:
+        codes = tuple(EXIT_CODES.values())
+        report_exit_codes(reached, stats)
+    if ignore_tree_shape:
+        info("The tree shape is assumed: the labels and pairs with a shape error are dropped.")
 
     if not (smt2 is not None or print_chc or solver):
         return stats
@@ -396,56 +412,8 @@ def verify(
     def run(check: str, tree: SymbolicTree[TLab], make_context: Callable[[], AnalysisContext]) -> None:
         run_check(function, check, tree, make_context, smt2, print_chc, solver, timeout, flags, stats)
 
-    if not separate:
-        run_combined(env, lab_tree, reached, pre_ctx, post, tree_shape or post is not None, run, stats)
-        return stats
-
-    def memory_context(code: ExitCode) -> AnalysisContext:
-        return AnalysisContext(env, pre=pre_ctx(), label_error=memory_label_error([code], env))
-
-    if not (tree_shape or post):
-        for name, code in EXIT_CODES.items():
-            if code in reached:
-                run(name, lab_tree, functools.partial(memory_context, code))
-        return stats
-
-    info(
-        "The tree-shape and postcondition checks assume memory safety: the memory systems are not built and the runs "
-        "ending in ERR, OOM or LABEL_OVERFLOW are dropped."
-    )
-    if flags.prune_pairs:
-        warning("--prune-pairs is not available in the current pipeline, it is ignored.")
-
-    def taint() -> tuple[TaintingEngine, SymbolicTree[TLab]]:
-        engine = TaintingEngine.from_lab(without_memory_errors(lab_tree, env), env)
-        return engine, engine.finals()
-
-    (engine, shape_tree), stats.taints_generation_elapsed_time = progress("Generating taints", taint)
-    stats.tainted_labels_count = len(shape_tree.labels)
-    stats.record_memory("taints")
-    console.print(
-        f"Taint generation completed in {format_timespan(stats.taints_generation_elapsed_time)}: "
-        f"{stats.tainted_labels_count} tainted labels."
-    )
-
-    if tree_shape:
-
-        def shape_context() -> AnalysisContext:
-            return AnalysisContext(
-                env, pre=pre_ctx(), label_error=shape_label_error(engine), edge_error=shape_edge_error(engine)
-            )
-
-        run(TREE_SHAPE, shape_tree, shape_context)
-
-    if post is not None:
-        info("The postcondition check assumes that the function is memory safe and that the output heap is a tree.")
-
-        def post_context() -> AnalysisContext:
-            post_ctx = post()
-            return AnalysisContext(env, pre=pre_ctx(), post=post_ctx, label_error=post_label_error(engine, post_ctx))
-
-        run(POST_CHECK, shape_tree, post_context)
-
+    shape = (tree_shape and not ignore_tree_shape) or post is not None
+    run_combined(env, lab_tree, reached, codes, pre_ctx, post, shape, ignore_tree_shape, run, stats)
     return stats
 
 
@@ -453,20 +421,27 @@ def run_combined(
     env: Env,
     lab_tree: SymbolicTree[TLab],
     reached: set[ExitCode],
+    codes: tuple[ExitCode, ...],
     pre_ctx: Callable[[], SDTAContext | None],
     post: Callable[[], SDTAContext] | None,
     shape: bool,
+    ignore_tree_shape: bool,
     run: Callable[[str, SymbolicTree[TLab], Callable[[], AnalysisContext]], None],
     stats: Stats,
 ) -> None:
-    """The system `COMBINED`, whose error is a memory error (every exit status), with `shape` a shape error and with
-    `post` a post error. Without `shape` it is on the Lab labels, and it is not built when no exit status is reached.
-    With `shape` it is on the tainting of all the runs (the runs ending in ERR, OOM or label overflow included): the
-    post error of a run that is not memory safe or not a tree has no meaning, but such a run raises the memory or
-    the shape error anyway, so the system is sat iff the separate checks are."""
-    codes = tuple(EXIT_CODES.values())
+    """The system `COMBINED`, whose error is a memory error of `codes`, with `shape` a shape error (unless
+    `ignore_tree_shape`) and with `post` a post error. Without `shape` it is on the Lab labels, and it is not built
+    when no exit status of `codes` is reached. With `shape` it is on the tainting of the runs of `lab_tree` (the runs
+    ending in ERR, OOM or label overflow included, unless they were dropped): the post error of a run that is not
+    memory safe or not a tree has no meaning, but such a run raises the memory or the shape error anyway, so the
+    system is sat iff the separate checks are. With `ignore_tree_shape` the labels and pairs with a shape error and
+    their cones are dropped instead (`without_shape_errors`)."""
     if not shape:
         if not reached & set(codes):
+            if not codes:
+                info(
+                    f"{COMBINED}: nothing to check, memory safety is assumed and neither --tree-shape nor --post given."
+                )
             return
         info(f"{COMBINED}: one system for every memory exit status.")
 
@@ -476,8 +451,17 @@ def run_combined(
         run(COMBINED, lab_tree, memory_context)
         return
 
-    checks = "memory safety, the tree shape" + (" and the postcondition" if post is not None else "")
-    info(f"{COMBINED}: one system checks {checks} together, without assumptions (--separate: one system per check).")
+    checks = [
+        name
+        for name, on in (
+            ("memory safety", bool(codes)),
+            ("the tree shape", not ignore_tree_shape),
+            ("the postcondition", post is not None),
+        )
+        if on
+    ]
+    listed = checks[0] if len(checks) == 1 else f"{', '.join(checks[:-1])} and {checks[-1]}"
+    info(f"{COMBINED}: one system checks {listed} together.")
 
     def taint() -> tuple[TaintingEngine, SymbolicTree[TLab]]:
         engine = TaintingEngine.from_lab(lab_tree, env)
@@ -490,6 +474,12 @@ def run_combined(
         f"Taint generation completed in {format_timespan(stats.taints_generation_elapsed_time)}: "
         f"{stats.tainted_labels_count} tainted labels."
     )
+    edge_error = no_edge_error
+    if ignore_tree_shape:
+        tree, elapsed = progress("Dropping the shape errors", lambda: without_shape_errors(tree, engine))
+        console.print(f"Shape errors dropped in {format_timespan(elapsed)}: {len(tree.labels)} tainted labels left.")
+    else:
+        edge_error = shape_edge_error(engine)
 
     def context() -> AnalysisContext:
         post_ctx = None if post is None else post()
@@ -497,8 +487,8 @@ def run_combined(
             env,
             pre=pre_ctx(),
             post=post_ctx,
-            label_error=combined_label_error(engine, codes, env, post_ctx),
-            edge_error=shape_edge_error(engine),
+            label_error=combined_label_error(engine, codes, env, post_ctx, shape=not ignore_tree_shape),
+            edge_error=edge_error,
         )
 
     run(COMBINED, tree, context)
@@ -517,27 +507,37 @@ def report_exit_codes(reached: set[ExitCode], stats: Stats) -> None:
             success(f"{name} is trivially satisfiable, the function is correct with respect to {name}.")
 
 
+def pruned(
+    tree: SymbolicTree[TLab], keep_label: Callable[[TLab], bool], keep_edge: Callable[[Edge[TLab]], bool]
+) -> SymbolicTree[TLab]:
+    """`tree` without the labels that `keep_label` rejects, their pairs and the pairs that `keep_edge` rejects, and
+    without their cones: what no longer composes a finite tree from a root (`SymbolicTree.filter_edges`)."""
+    kept = frozenset(filter(keep_label, tree.labels))
+    edges = frozenset(e for e in tree.edges if e.parent in kept and e.child in kept and keep_edge(e))
+    return SymbolicTree(edges, tree.roots & kept, tree.arity, tree.leaves & kept).filter_edges(lambda _: True)
+
+
 def without_memory_errors(tree: SymbolicTree[TLab], env: Env) -> SymbolicTree[TLab]:
-    """`tree` without the labels whose lace ends in ERR, OOM or label overflow, their edges, and what no longer
-    composes a finite tree from a root."""
+    """`tree` without the labels whose lace ends in ERR, OOM or label overflow, and their cones (`pruned`)."""
     codes = set(EXIT_CODES.values())
+    return pruned(tree, lambda label: label_exit(label.lab, env) not in codes, lambda _: True)
 
-    def ok(label: TLab) -> bool:
-        return label_exit(label.lab, env) not in codes
 
-    kept = SymbolicTree(
-        frozenset(e for e in tree.edges if ok(e.parent) and ok(e.child)),
-        frozenset(filter(ok, tree.roots)),
-        tree.arity,
-        frozenset(filter(ok, tree.leaves)),
-    )
-    return kept.filter_edges(lambda _: True)
+def without_shape_errors(tree: SymbolicTree[TLab], engine: TaintingEngine) -> SymbolicTree[TLab]:
+    """`tree` without the labels and the pairs with a shape error (`shape.label_errors`, `shape.pair_errors`), and
+    their cones (`pruned`)."""
+    return pruned(tree, lambda label: not label_errors(engine, label), lambda edge: not pair_errors(engine, edge))
+
+
+def arities(system: CHCSystem) -> list[int]:
+    """The arity of each predicate used by the clauses of `system`."""
+    used = {p.symbol_name(): p for c in system.clauses for p in predicates(c)}
+    return [len(cast("_FunctionType", p.symbol_type()).param_types) for p in used.values()]
 
 
 def arity_sum(system: CHCSystem) -> int:
     """The arguments of the predicates used by the clauses of `system`, summed."""
-    used = {p.symbol_name(): p for c in system.clauses for p in predicates(c)}
-    return sum(len(cast("_FunctionType", p.symbol_type()).param_types) for p in used.values())
+    return sum(arities(system))
 
 
 def write_system(system: CHCSystem, path: Path | None, print_chc: bool, check: str) -> None:
@@ -590,18 +590,23 @@ def fresh_pysmt_env() -> Iterator[None]:
         environment.pop_env()
 
 
-def clause_system(part: SymbolicTree[TLab], context: AnalysisContext, prop: int, merge: bool = False) -> CHCSystem:
+def clause_system(
+    part: SymbolicTree[TLab], context: AnalysisContext, prop: int, merge: bool = False
+) -> tuple[CHCSystem, float]:
     """The clauses of `part` (`clauses_from_tree`), after the must analysis of equalities and constants when `prop`
-    is 1 (forward) or 2 (forward and backward), and the merging of the cp-equivalent predicates with `merge`."""
+    is 1 (forward) or 2 (forward and backward), and the merging of the cp-equivalent predicates with `merge`; and
+    the time of the analysis and the merging, in seconds."""
     clauses = list(clauses_from_tree(part, context))
+    start = time.perf_counter()
     if prop:
         clauses = MustEqConstEngine(clauses, backward=prop == PROP_BACKWARD).outputs()
     if merge:
         formulas = [c.to_formula() for c in merge_predicates([HornClause.of(c) for c in clauses])]
     else:
         formulas = [c.to_formula() for c in clauses]
+    analysis = time.perf_counter() - start if prop or merge else 0.0
     used = {p.symbol_name(): p for c in formulas for p in predicates(c)}
-    return CHCSystem(predicates=list(used.values()), clauses=formulas)
+    return CHCSystem(predicates=list(used.values()), clauses=formulas), analysis
 
 
 def build_system(
@@ -613,12 +618,15 @@ def build_system(
     check: str,
 ) -> tuple[CHCSystem, tuple[int, int, int]]:
     """The CHC system of `part` and its counts (`system_counts`)."""
-    system, elapsed = progress(
+    (system, analysis), elapsed = progress(
         f"Creating the CHC system {name}", lambda: clause_system(part, make_context(), flags.prop, flags.merge)
     )
     stats.system_creation_elapsed_time[check] += elapsed
+    stats.analysis_elapsed_time[check] += analysis
     counts = system_counts(system)
-    stats.system_args_count[check] = stats.system_args_count.get(check, 0) + arity_sum(system)
+    sizes = arities(system)
+    stats.system_args_count[check] = stats.system_args_count.get(check, 0) + sum(sizes)
+    stats.largest_arity[check] = max(stats.largest_arity[check], *sizes, 0)
     console.print(
         f"CHC system {name} created in {format_timespan(elapsed)}: {counts[0]} predicates, {counts[1]} clauses."
     )
@@ -637,6 +645,7 @@ def solve_system(
             return None
     status, elapsed = progress(f"Solving {name}", lambda: check_sat(solver, system, left))
     stats.check_sat_elapsed_time[check] += elapsed
+    stats.largest_check_sat_elapsed_time[check] = max(stats.largest_check_sat_elapsed_time[check], elapsed)
     console.print(f"{name} solved in {format_timespan(elapsed)}: {status.value}.")
     return status
 
@@ -783,12 +792,20 @@ def verify_cmd(
             help="also check that the output tree satisfies this postcondition (under --pre), and its tree shape",
         ),
     ] = None,
-    separate: Annotated[
+    ignore_mem_safety: Annotated[
         bool,
         typer.Option(
-            "--separate",
-            help="one system per check instead of one combined system: per memory exit status, or --tree-shape and "
-            "--post, each assuming memory safety (and --post the tree shape)",
+            "--ignore-mem-safety",
+            help="assume memory safety: drop the runs ending in ERR, OOM or label overflow (and their cones) and do "
+            "not check the memory errors",
+        ),
+    ] = False,
+    ignore_tree_shape: Annotated[
+        bool,
+        typer.Option(
+            "--ignore-tree-shape",
+            help="assume the tree shape: drop the labels and pairs with a shape error (and their cones) and do not "
+            "check the shape errors; with --post only",
         ),
     ] = False,
     split: Annotated[
@@ -849,6 +866,9 @@ def verify_cmd(
         if function is None:
             raise typer.Exit(1)
         info(f"Parent field: {parent}, nil in every input node and not a child for the automata.")
+    if ignore_tree_shape and (tree_shape or post is None):
+        error("--ignore-tree-shape needs --post and excludes --tree-shape.")
+        raise typer.Exit(1)
 
     try:
         solver = make_solver(z3) if check_sat_flag else None
@@ -867,7 +887,8 @@ def verify_cmd(
         FeatureFlags(split=split, prune_pairs=prune_pairs, prop=prop, merge=merge),
         tree_shape,
         POST[post] if post else None,
-        separate,
+        ignore_mem_safety,
+        ignore_tree_shape,
     )
     dump_stats(function, stats, produce_csv, produce_json)
 

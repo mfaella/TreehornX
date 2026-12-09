@@ -16,7 +16,9 @@ The checks:
 * combined (`combined_label_error`, with `shape_edge_error`): memory, tree shape and postcondition in one system, on
   the tainting of all the runs (the runs ending in a memory error included). The post error of a run that is not
   memory safe or not a tree has no meaning, but such a run raises the memory or shape error anyway: the system is
-  sat iff the three checks are.
+  sat iff the three checks are. With `--ignore-mem-safety`/`--ignore-tree-shape` the memory or shape error is left
+  out, and the labels and pairs raising it are dropped from the tree before (`main.without_memory_errors`,
+  `main.without_shape_errors`).
 """
 
 from __future__ import annotations
@@ -119,10 +121,20 @@ def post_label_error(engine: TaintingEngine, post: SDTAContext, accept_empty: bo
 
 
 def combined_label_error(
-    engine: TaintingEngine, exit_codes: Iterable[ExitCode], env: Env, post: SDTAContext | None = None
+    engine: TaintingEngine,
+    exit_codes: Iterable[ExitCode],
+    env: Env,
+    post: SDTAContext | None = None,
+    shape: bool = True,
 ) -> LabelError:
-    """The memory error of `exit_codes`, the shape error of the node, or (with `post`) the post error."""
-    errors = [memory_label_error(exit_codes, env), shape_label_error(engine)]
+    """The memory error of `exit_codes` (none when empty), with `shape` the shape error of the node, or (with
+    `post`) the post error."""
+    codes = tuple(exit_codes)
+    errors: list[LabelError] = []
+    if codes:
+        errors.append(memory_label_error(codes, env))
+    if shape:
+        errors.append(shape_label_error(engine))
     if post is not None:
         errors.append(post_label_error(engine, post))
 
