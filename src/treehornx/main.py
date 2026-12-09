@@ -55,6 +55,8 @@ from treehornx.analysis.constraints.sdta.SDTAContext import (
     sll_sorted_ctx,
     sll_sorted_strict_ctx,
 )
+from treehornx.analysis.transform.horn import HornClause
+from treehornx.analysis.transform.merge import merge_predicates
 from treehornx.enum_models.enviroment import Env
 from treehornx.enum_models.helpers import label_exit
 from treehornx.enum_models.labels import ExitCode, TLab
@@ -588,13 +590,16 @@ def fresh_pysmt_env() -> Iterator[None]:
         environment.pop_env()
 
 
-def clause_system(part: SymbolicTree[TLab], context: AnalysisContext, prop: int) -> CHCSystem:
+def clause_system(part: SymbolicTree[TLab], context: AnalysisContext, prop: int, merge: bool = False) -> CHCSystem:
     """The clauses of `part` (`clauses_from_tree`), after the must analysis of equalities and constants when `prop`
-    is 1 (forward) or 2 (forward and backward)."""
+    is 1 (forward) or 2 (forward and backward), and the merging of the cp-equivalent predicates with `merge`."""
     clauses = list(clauses_from_tree(part, context))
     if prop:
         clauses = MustEqConstEngine(clauses, backward=prop == PROP_BACKWARD).outputs()
-    formulas = [c.to_formula() for c in clauses]
+    if merge:
+        formulas = [c.to_formula() for c in merge_predicates([HornClause.of(c) for c in clauses])]
+    else:
+        formulas = [c.to_formula() for c in clauses]
     used = {p.symbol_name(): p for c in formulas for p in predicates(c)}
     return CHCSystem(predicates=list(used.values()), clauses=formulas)
 
@@ -609,7 +614,7 @@ def build_system(
 ) -> tuple[CHCSystem, tuple[int, int, int]]:
     """The CHC system of `part` and its counts (`system_counts`)."""
     system, elapsed = progress(
-        f"Creating the CHC system {name}", lambda: clause_system(part, make_context(), flags.prop)
+        f"Creating the CHC system {name}", lambda: clause_system(part, make_context(), flags.prop, flags.merge)
     )
     stats.system_creation_elapsed_time[check] += elapsed
     counts = system_counts(system)
@@ -807,6 +812,10 @@ def verify_cmd(
             help="must analysis of equalities and constants on the clauses: 0 none, 1 forward, 2 forward and backward",
         ),
     ] = 0,
+    merge: Annotated[
+        bool,
+        typer.Option("--merge", help="merge the cp-equivalent predicates (syntactic bodies) after --prop"),
+    ] = False,
     prune_pairs: Annotated[
         bool,
         typer.Option(
@@ -855,7 +864,7 @@ def verify_cmd(
         print_chc,
         solver,
         timeout,
-        FeatureFlags(split=split, prune_pairs=prune_pairs, prop=prop),
+        FeatureFlags(split=split, prune_pairs=prune_pairs, prop=prop, merge=merge),
         tree_shape,
         POST[post] if post else None,
         separate,

@@ -29,6 +29,7 @@ uv run treehornx verify FILE.c --pre bst -m 1 -n 128                    # CLI: b
 uv run treehornx verify FILE.c --smt2 . --no-check-sat                  # only write one SMT-LIB2 system per exit status
 uv run treehornx verify FILE.c --tree-shape --pre bst --z3 ./z3         # one system: memory safety + tree shape
 uv run treehornx verify FILE.c --pre bst --post bst --split 1 --prop 2  # one system: memory, tree shape, output is a bst
+uv run treehornx verify FILE.c --pre rb --post rb --prop 2 --merge       # merge the cp-equivalent predicates
 uv run treehornx verify FILE.c --pre bst --post bst --separate          # one system per check, with the assumptions
 ```
 
@@ -218,8 +219,9 @@ uv run treehornx verify FILE.c --pre bst --post bst --separate          # one sy
 `feature_flags.py::FeatureFlags` changes the size/shape of the systems, not their meaning: `split` (`--split L`,
 `SymbolicTree.split` before building each system: 1 one system per maximal body, 2 per body, 3 per root; solved one
 by one, sat iff all sat, `--smt2 DIR` writes `DIR/<function>_<check>_split<L>/` with an `index.csv`), `prune_pairs`
-(`--prune-pairs`, yices2 on the Lab pairs, `Lab/prune.py`; ignored by the current pipeline) and `prop` (`--prop L`:
-`MustEqConstEngine` on the clauses, 0 none, 1 forward, 2 forward and backward; default 0). There is no clause
+(`--prune-pairs`, yices2 on the Lab pairs, `Lab/prune.py`; ignored by the current pipeline), `prop` (`--prop L`:
+`MustEqConstEngine` on the clauses, 0 none, 1 forward, 2 forward and backward; default 0) and `merge` (`--merge`:
+`merge_predicates` after the must analysis, in `main.clause_system`; default off). There is no clause
 cleaning (`--clean-clause` was removed) and no `--late-constraints`: the clause encoding puts the constraints of a node
 on its complete predicate only.
 
@@ -325,7 +327,7 @@ everything. The implementation follows the paper's "Efficient Implementation" fu
   coarsest partition is refined from the argument types by (classes of the premises, body id) of each clause; the body
   id (`SyntacticBodies`) is equality of the head/premise arguments and the set of constraints after renaming the
   symbols by first occurrence. The clauses of the non-representatives are removed and the premises renamed. It runs
-  after `MustEqConstEngine(...).outputs()` (`[HornClause.of(c) for c in ...]`) and is not wired into `main.py`.
+  after `MustEqConstEngine(...).outputs()` (`[HornClause.of(c) for c in ...]`), with `--merge`.
   Split 1, z3: rb insert pre/post rb 7801 → 5580 predicates, ~1 s; AVL insert bal 4702 → 2709, 42/42 sat (41/42
   without). Tried in the `pred-merge` worktree and not kept: SMT body equivalence (z3 qe/qe-light + Xor check, same
   partition on rb, 30–300 s), redundant argument filtering, unfolding (no z3 gain), the query-answer transformation
