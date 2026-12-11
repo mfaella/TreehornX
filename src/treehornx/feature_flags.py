@@ -18,3 +18,9 @@ class FeatureFlags:
     1 forward only, 2 forward and backward."""
     merge: bool = False
     """`--merge`: merge the cp-equivalent predicates (`analysis/transform/merge.py`) after the must analysis."""
+    data_liveness: bool = False
+    """`--data-liveness`: a frame gives as arguments of its predicate only the data variables live at its pc
+    (`liveness.live_data_vars`, `AnalysisContext.live_data`)."""
+    slice: bool = False
+    """`--slice`: remove the arguments constrained only by equalities between variables or not constrained at all
+    (`analysis/transform/slice.py`), after the must analysis and before the merging."""

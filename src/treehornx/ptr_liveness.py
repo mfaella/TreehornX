@@ -10,6 +10,7 @@ so the verdicts do not change. Lab labels, m = 1: AVL insertion with heights 550
 from dataclasses import replace
 
 from treehornx import ir
+from treehornx.liveness import live_variables
 
 
 def pointer_uses(s: ir.Stmt, root: int) -> frozenset[int]:
@@ -41,21 +42,8 @@ def pointer_defs(s: ir.Stmt) -> frozenset[int]:
 
 
 def live_pointers(function: ir.Function) -> list[frozenset[int]]:
-    """The pointer variables live at the entry of each statement (least fixpoint of
-    live(pc) = uses(pc) | (live of the successors - defs(pc)))."""
-    statements = function.statements
-    live = [frozenset[int]() for _ in statements]
-    changed = True
-    while changed:
-        changed = False
-        for pc in reversed(range(len(statements))):
-            s = statements[pc]
-            after = frozenset[int]().union(*(live[t] for t in function.successors(pc)))
-            new = pointer_uses(s, function.ROOT) | (after - pointer_defs(s))
-            if new != live[pc]:
-                live[pc] = new
-                changed = True
-    return live
+    """The pointer variables live at the entry of each statement (`liveness.live_variables`)."""
+    return live_variables(function, lambda s: pointer_uses(s, function.ROOT), pointer_defs)
 
 
 def nil_on_edge(function: ir.Function, pc: int, succ: int) -> frozenset[int]:

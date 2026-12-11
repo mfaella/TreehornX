@@ -92,6 +92,14 @@ uv run treehornx verify FILE.c --pre bst --post bst --ignore-mem-safety --ignore
    update): Lab labels, m = 1, AVL height insert 5507 -> 2235, rb delete 30416 -> 2288; split 1, prop 2, merge:
    AVL height pre/post z3 1405 -> 853 s, rb delete pre/post unknown -> sat (531 s). A nil just before a
    reassignment (`x := nil; x := q->right`) also helps: skipping it gives 2451 AVL height labels.
+   The data variables get the same backward liveness (`liveness.py::live_data_vars`, the fixpoint
+   `live_variables` is shared with `ptr_liveness.py`; uses: an assigned expression, a stored value, a data condition;
+   defs: `d := e`, `d := cond`, `d := p->df`; Exit reads none), but the IR is not changed: with `--data-liveness`
+   (default on, `FeatureFlags.data_liveness`, `AnalysisContext.live_data`) a kept frame gives as arguments only the
+   data variables live at its pc (`AnalysisContext.lab_symbols`); a dead one stays a quantified variable of the
+   label and link constraints. Sum of the arities, `--no-check-sat`: split 0 prop 0: rb insert 92667 -> 51004,
+   rb delete 861626 -> 380114, AVL bal insert 698736 -> 275668, AVL height insert 915355 -> 378459; split 1, prop 2,
+   merge: rb insert 18490 -> 14425, rb delete 249044 -> 145576, AVL bal 57497 -> 38193, AVL height 269438 -> 86747.
 2. **Enumerate the shape** — `enum_models/LabEngine.py` (on top of the generic worklist fixpoint in
    `symbolic/SymbolicEngine.py`) computes every *label* (a node's log of frames) and every *pair*
    (parent label, child label, child index j) reachable within bounds m (allocations) and n (frames per label).
@@ -236,7 +244,20 @@ uv run treehornx verify FILE.c --pre bst --post bst --ignore-mem-safety --ignore
 by one, sat iff all sat, `--smt2 DIR` writes `DIR/<function>_<check>_split<L>/` with an `index.csv`), `prune_pairs`
 (`--prune-pairs`, yices2 on the Lab pairs, `Lab/prune.py`; ignored by the current pipeline), `prop` (`--prop L`:
 `MustEqConstEngine` on the clauses, 0 none, 1 forward, 2 forward and backward; default 0) and `merge` (`--merge`:
-`merge_predicates` after the must analysis, in `main.clause_system`; default off). There is no clause
+`merge_predicates` after the must analysis, in `main.clause_system`; default off) and `slice` (`--slice`: `analysis/transform/slice.py::slice_arguments` after the must analysis and
+before the merge: removes the argument positions that are not needed (`normalize` first replaces the variables joined
+by copies `x = y` by one representative per clause and drops the copies; arguments must be variables or constants, the
+must analysis puts constants in heads and premises; free positions = greatest fixpoint, needed = least fixpoint from
+guards, definitions, needed head arguments, variables with two sources and constant premise arguments) and the
+definitions of the variables that do not matter; it only removes, so a sat sliced system means a sat original one;
+default off). Split 1, prop 2, merge, ptr liveness, z3 5.3.3: slice alone vs data liveness alone,
+sum of arities rb insert 7089 vs 14425 (z3 31 vs 52 s), AVL bal 18475 vs 38193 (37 vs 100 s), AVL height 36856 vs
+86747 (85 vs 186 s), rb delete 74108 vs 145576 (z3 344 vs 443 s). It misses 26-35% of the dead data variables on
+rb/AVL (a dead value passed to a child and back is a join of two derived values). `--slice --data-liveness`, all 8
+sat: rb delete z3 330 s (slowest system 107 s, analysis 122 s, wall 464 s), rb insert 31 s, AVL bal 39 s, AVL height
+73 s. rb delete is sensitive to z3: before `normalize` (same removed positions, copies kept) slice alone was unknown
+(system 140 > 1356 s, 6.5 s after `normalize`), and with the shipped z3 5.3.1 system 62 of the full set-up runs
+> 1542 s (6 s with 5.3.3). The worktrees have no `./z3`: pass `--z3` to `scripts/benchmark.py`. There is no clause
 cleaning (`--clean-clause` was removed) and no `--late-constraints`: the clause encoding puts the constraints of a node
 on its complete predicate only.
 

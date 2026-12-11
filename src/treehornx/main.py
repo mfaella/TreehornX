@@ -55,6 +55,7 @@ from treehornx.analysis.constraints.sdta.SDTAContext import (
 )
 from treehornx.analysis.transform.horn import HornClause
 from treehornx.analysis.transform.merge import merge_predicates
+from treehornx.analysis.transform.slice import SliceStats, slice_arguments
 from treehornx.enum_models.enviroment import Env
 from treehornx.enum_models.helpers import label_exit
 from treehornx.enum_models.labels import ExitCode, TLab
@@ -62,6 +63,7 @@ from treehornx.enum_models.LabEngine import LabEngine
 from treehornx.enum_models.shape import label_errors, pair_errors
 from treehornx.enum_models.TaintingEngine import TaintingEngine
 from treehornx.feature_flags import FeatureFlags
+from treehornx.liveness import live_data_vars
 from treehornx.parser import SubsetError, parse_file
 from treehornx.ptr_liveness import nullify_dead_pointers
 from treehornx.symbolic_tree import NO_SPLIT, Edge, SymbolicTree, ordered
@@ -158,6 +160,10 @@ class Stats:
     system_args_count: dict[str, int] = field(default_factory=dict[str, int])
     """The arguments of the predicates of every system of the check (sum of the arities)."""
     largest_arity: dict[str, int] = field(default_factory=dict[str, int])
+    sliced_args_count: dict[str, int] = field(default_factory=dict[str, int])
+    """The positions removed by `--slice` from the predicates of every system of the check."""
+    sliced_free_count: dict[str, int] = field(default_factory=dict[str, int])
+    """The free positions among them."""
     """The largest arity of a predicate of the systems of the check."""
     memory_peak_mb: dict[str, float] = field(default_factory=dict[str, float])
     """The peak resident memory of the process (MB) after each step, so far."""
@@ -592,20 +598,30 @@ def fresh_pysmt_env() -> Iterator[None]:
 
 
 def clause_system(
-    part: SymbolicTree[TLab], context: AnalysisContext, prop: int, merge: bool = False
+    part: SymbolicTree[TLab],
+    context: AnalysisContext,
+    prop: int,
+    merge: bool = False,
+    slice_stats: SliceStats | None = None,
 ) -> tuple[CHCSystem, float]:
     """The clauses of `part` (`clauses_from_tree`), after the must analysis of equalities and constants when `prop`
-    is 1 (forward) or 2 (forward and backward), and the merging of the cp-equivalent predicates with `merge`; and
-    the time of the analysis and the merging, in seconds."""
+    is 1 (forward) or 2 (forward and backward), the slicing of the arguments when `slice_stats` is given (it gets
+    the counts), and the merging of the cp-equivalent predicates with `merge`; and the time of the analysis, the
+    slicing and the merging, in seconds."""
     clauses = list(clauses_from_tree(part, context))
     start = time.perf_counter()
     if prop:
         clauses = MustEqConstEngine(clauses, backward=prop == PROP_BACKWARD).outputs()
-    if merge:
-        formulas = [c.to_formula() for c in merge_predicates([HornClause.of(c) for c in clauses])]
+    if slice_stats is not None or merge:
+        horn = [HornClause.of(c) for c in clauses]
+        if slice_stats is not None:
+            horn = slice_arguments(horn, slice_stats)
+        if merge:
+            horn = merge_predicates(horn)
+        formulas = [c.to_formula() for c in horn]
     else:
         formulas = [c.to_formula() for c in clauses]
-    analysis = time.perf_counter() - start if prop or merge else 0.0
+    analysis = time.perf_counter() - start if prop or merge or slice_stats is not None else 0.0
     used = {p.symbol_name(): p for c in formulas for p in predicates(c)}
     return CHCSystem(predicates=list(used.values()), clauses=formulas), analysis
 
@@ -619,9 +635,19 @@ def build_system(
     check: str,
 ) -> tuple[CHCSystem, tuple[int, int, int]]:
     """The CHC system of `part` and its counts (`system_counts`)."""
-    (system, analysis), elapsed = progress(
-        f"Creating the CHC system {name}", lambda: clause_system(part, make_context(), flags.prop, flags.merge)
-    )
+
+    def make() -> tuple[CHCSystem, float]:
+        context = make_context()
+        if flags.data_liveness:
+            context = replace(context, live_data=live_data_vars(context.function))
+        slice_stats = SliceStats() if flags.slice else None
+        result = clause_system(part, context, flags.prop, flags.merge, slice_stats)
+        if slice_stats is not None:
+            stats.sliced_free_count[check] = stats.sliced_free_count.get(check, 0) + slice_stats.free
+            stats.sliced_args_count[check] = stats.sliced_args_count.get(check, 0) + slice_stats.removed
+        return result
+
+    (system, analysis), elapsed = progress(f"Creating the CHC system {name}", make)
     stats.system_creation_elapsed_time[check] += elapsed
     stats.analysis_elapsed_time[check] += analysis
     counts = system_counts(system)
@@ -834,6 +860,22 @@ def verify_cmd(
         bool,
         typer.Option("--merge", help="merge the cp-equivalent predicates (syntactic bodies) after --prop"),
     ] = False,
+    slice_args: Annotated[
+        bool,
+        typer.Option(
+            "--slice/--no-slice",
+            help="remove the arguments constrained only by equalities between variables or not constrained at all, "
+            "after --prop and before --merge",
+        ),
+    ] = False,
+    data_liveness: Annotated[
+        bool,
+        typer.Option(
+            "--data-liveness/--no-data-liveness",
+            help="give a frame as arguments of its predicate only the data variables live at its pc: fewer "
+            "arguments, same verdicts",
+        ),
+    ] = True,
     ptr_liveness: Annotated[
         bool,
         typer.Option(
@@ -895,7 +937,9 @@ def verify_cmd(
         print_chc,
         solver,
         timeout,
-        FeatureFlags(split=split, prune_pairs=prune_pairs, prop=prop, merge=merge),
+        FeatureFlags(
+            split=split, prune_pairs=prune_pairs, prop=prop, merge=merge, data_liveness=data_liveness, slice=slice_args
+        ),
         tree_shape,
         POST[post] if post else None,
         ignore_mem_safety,

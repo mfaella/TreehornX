@@ -5,7 +5,8 @@ A predicate is a pair (TLab, slot) (`Predicate`): `slot = j` holds the node afte
 predicate are, in order:
 
 * pre: `pre_s<i>` of the input slots i ≤ j, or `pre_n` of the complete input node;
-* lab: the data of the kept frames (`kept_frames`); the first frame gives only its data fields;
+* lab: the data of the kept frames (`kept_frames`); the first frame gives only its data fields; with `live_data`
+  a frame gives only the data variables live at its pc (`liveness.py`);
 * post: `post_s<i>` of the structural slots i ≤ j, or `post_n` of the complete output node, then the trail states;
 * the error flag: `e<j+1>`, or `e<k+m>` of the complete node. It is last: on the rb post systems this order gives
   z3 about 6% less work than the flag after pre (rlimit-count at fixed seeds).
@@ -30,7 +31,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import Callable, ClassVar, Iterator
+from typing import Callable, ClassVar, Iterator, Sequence
 
 from frozendict import frozendict
 from pysmt import shortcuts as ps
@@ -91,6 +92,9 @@ class AnalysisContext:
         default_factory=dict[tuple[Lab, Role | None], tuple[FNode, ...]], repr=False
     )
     """`label_constraints` of every (label, role), built on the entry of the label's prefix."""
+    live_data: Sequence[frozenset[int]] | None = None
+    """The data variables live at each pc (`liveness.live_data_vars`, `--data-liveness`): a frame gives only these
+    as arguments of the predicate. None gives every data variable."""
 
     @property
     def function(self) -> ir.Function:
@@ -131,6 +135,14 @@ class AnalysisContext:
 
     def frame_symbols(self, index: int, role: Role | None = None) -> list[FNode]:
         return [*self.var_symbols(index, role), *self.field_symbols(index, role)]
+
+    def live_var_symbols(self, lab: Lab, index: int, role: Role | None = None) -> list[FNode]:
+        """The data variables of the frame `index` of `lab` that are live at its pc (all of them without
+        `live_data`)."""
+        if self.live_data is None:
+            return self.var_symbols(index, role)
+        live = self.live_data[lab[index].pc]
+        return [self.var_symbol(v.id, index, role) for v in self.function.data_vars if v.id in live]
 
     _BINARY_OPS: ClassVar[dict[str, Callable[[FNode, FNode], FNode]]] = {
         "+": ps.Plus,
@@ -178,11 +190,15 @@ class AnalysisContext:
 
     def lab_symbols(self, lab: Lab, role: Role | None = None) -> list[FNode]:
         """The data of the kept frames of `lab`; the first frame gives only its data fields (its data variables are
-        never read)."""
+        never read), the other frames their live data variables (`live_var_symbols`) and their data fields."""
         return [
             s
             for i in self.kept_frames(lab)
-            for s in (self.field_symbols(i, role) if i == 1 else self.frame_symbols(i, role))
+            for s in (
+                self.field_symbols(i, role)
+                if i == 1
+                else [*self.live_var_symbols(lab, i, role), *self.field_symbols(i, role)]
+            )
         ]
 
     def initial_constraints(self, role: Role | None = None) -> list[FNode]:
